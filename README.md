@@ -34,11 +34,12 @@ npm test
 npm run build
 ```
 
-host plugin:
+host plugin (host packages are not published to npm yet, so link the local host
+runtime closure first):
 
 ```sh
+host_RUNTIME_ROOT=/path/to/host/local/host_runtime node scripts/link-host-runtime.mjs
 cd host
-npm install          # or link host types via scripts/link-host-runtime.mjs
 npm test
 npm run build
 ```
