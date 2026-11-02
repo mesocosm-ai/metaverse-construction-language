@@ -1,0 +1,118 @@
+import { ClientActionAdapter, EventDispatchResult, InterimStateEvent, ServiceBridgeAdapter } from "../types";
+import { ViewStateStore } from "./ViewStateStore";
+
+export class EventBridge {
+  private serviceBridge?: ServiceBridgeAdapter;
+  private viewStateStore: ViewStateStore;
+  private spaceId: string;
+  private getSnapshotId: () => string;
+  private contractVersion: string;
+
+  constructor(
+    viewStateStore: ViewStateStore,
+    spaceId: string,
+    contractVersion: string,
+    getSnapshotId: () => string,
+    serviceBridge?: ServiceBridgeAdapter,
+    _clientActionAdapter?: ClientActionAdapter
+  ) {
+    this.viewStateStore = viewStateStore;
+    this.spaceId = spaceId;
+    this.contractVersion = contractVersion;
+    this.getSnapshotId = getSnapshotId;
+    this.serviceBridge = serviceBridge;
+  }
+
+  public async triggerAction(
+    componentId: string,
+    eventName: string,
+    parameters: Record<string, any> = {},
+    componentContextMap: Record<string, any> = {},
+    requestId?: string,
+    originatedFromUserGesture = false,
+    onState?: (event: InterimStateEvent) => void
+  ): Promise<EventDispatchResult> {
+    const safeRequestId = requestId ?? this.createRequestId();
+    if (!this.serviceBridge) {
+      return {
+        requestId: safeRequestId,
+        isSuccess: false,
+        structuredError: {
+          code: "NO_SERVICE_BRIDGE",
+          message: `No service bridge configured for ${eventName}`,
+          contractVersion: this.contractVersion,
+        },
+        fallbackActionList: [{ type: "PARTIAL_DEGRADATION" }],
+      };
+    }
+
+    try {
+      const response = await this.serviceBridge.call({
+        spaceId: this.spaceId,
+        methodName: eventName,
+        inputParameters: parameters,
+        currentComponentId: componentId,
+        currentSnapshotId: this.getSnapshotId(),
+        componentContextMap,
+        originatedFromUserGesture,
+      }, onState);
+
+      if (!response.isSuccess) {
+        return {
+          requestId: safeRequestId,
+          isSuccess: false,
+          structuredError: response.structuredError,
+          fallbackActionList: response.fallbackActionList ?? [],
+          streamed: response.streamed,
+          reconciledState: response.reconciledState,
+          stateUpdate: response.reconciledState
+            ? (response.statePatch ?? response.returnData)
+            : undefined,
+          stateRemovedKeys: response.stateRemovedKeys,
+          dataVersion: response.dataVersion,
+        };
+      }
+
+      const clientActions = response.clientActionList ?? [];
+      if (clientActions.length) {
+        return {
+          requestId: safeRequestId,
+          isSuccess: false,
+          structuredError: {
+            code: "MCP_AUTH_UI_REQUIRED",
+            message: "Manage authorization in Plugins.",
+            manage_path: "/plugins",
+            contractVersion: this.contractVersion,
+          },
+          fallbackActionList: [],
+        };
+      }
+
+      this.viewStateStore.recordRemoteDataSnapshot(safeRequestId, response.returnData ?? {});
+      return {
+        requestId: safeRequestId,
+        isSuccess: true,
+        stateUpdate: response.statePatch ?? response.returnData ?? {},
+        stateRemovedKeys: response.stateRemovedKeys,
+        dataVersion: response.dataVersion,
+        streamed: response.streamed,
+        fallbackActionList: response.fallbackActionList ?? [],
+      };
+    } catch (error: any) {
+      return {
+        requestId: safeRequestId,
+        isSuccess: false,
+        structuredError: {
+          code: "BRIDGE_TIMEOUT_OR_FAIL",
+          message: error.message,
+          contractVersion: this.contractVersion,
+        },
+        fallbackActionList: [{ type: "PARTIAL_DEGRADATION" }],
+      };
+    }
+  }
+
+  private createRequestId(): string {
+    return `req-${Math.random().toString(16).slice(2, 10)}`;
+  }
+}

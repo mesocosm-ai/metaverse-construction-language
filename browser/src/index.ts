@@ -1,0 +1,1218 @@
+import { 
+  BindingDependencyNode,
+  BrowserRuntimeSnapshot,
+  BrowserRenderSDKConfig, 
+  BrowserRenderHandle, 
+  PollManifest,
+  RenderPatch,
+  RuntimeComponentHandle,
+  RuntimeActionRequest,
+  RuntimeTraceRecord,
+  StableViewCapture,
+  StableViewWaitOptions,
+  StableViewSnapshot,
+  StateChangeAction,
+  UIState 
+} from "./types";
+import { ViewStateStore } from "./runtime/ViewStateStore";
+import { mclPerf } from "./runtime/perf";
+import { serializeStableViewToMcl } from "./runtime/ViewExportSerializer";
+import { ExpressionEngine } from "./runtime/ExpressionEngine";
+import { EventBridge } from "./runtime/EventBridge";
+import { PollManager } from "./runtime/PollManager";
+import { RenderKernel } from "./render/RenderKernel";
+import { DOMRendererAdapter } from "./render/RendererAdapter";
+import { StyleRuntime } from "./render/StyleRuntime";
+import { IframeRenderHost } from "./render/IframeRenderHost";
+import { FallbackRenderManager } from "./render/FallbackRenderManager";
+import { BrowserContractLoader } from "./facade/BrowserContractLoader";
+import { MCLCompileFacade } from "./facade/MCLCompileFacade";
+
+export * from "./types";
+export { serializeStableViewToMcl } from "./runtime/ViewExportSerializer";
+export * from "./devtools/DebugPanel";
+export * from "./devtools/DiffViewer";
+
+export class BrowserRenderSDK implements BrowserRenderHandle {
+  private config: BrowserRenderSDKConfig;
+  private viewStateStore: ViewStateStore;
+  private expressionEngine: ExpressionEngine;
+  private eventBridge: EventBridge;
+  private renderKernel: RenderKernel;
+  private fallbackManager: FallbackRenderManager;
+  private contractLoader: BrowserContractLoader;
+  private compileFacade: MCLCompileFacade;
+  private styleRuntime: StyleRuntime;
+  private pollManager: PollManager;
+  private visibilityListener?: () => void;
+  private currentPageNamespace = "";
+  private currentStyleText = "";
+
+  private currentIrTree: any = null;
+  private currentVirtualTree: any = null;
+  private container: HTMLElement | null = null;
+  private iframeRenderHost: IframeRenderHost | null = null;
+  private renderHostSnapshot: any = null;
+  private diagnosticsList: Array<Record<string, any>> = [];
+  private bindingGraph: BindingDependencyNode[] = [];
+  private traceList: RuntimeTraceRecord[] = [];
+  private latestRenderPatchList: RenderPatch[] = [];
+  private componentContextMap: Record<string, RuntimeComponentHandle> = {};
+  private currentViewExport: StableViewSnapshot | undefined;
+  private instanceComponentMap: Record<string, { componentName: string; renderRole?: string; componentId?: string }> = {};
+  private componentLockMap = new Map<string, string>();
+  // Runtime responses contain a complete page-state snapshot. If two actions
+  // are in flight, applying an older response can resurrect loading state or
+  // data for a previously selected target.
+  private actionSequence = 0;
+  // A page switch (top-level surface hide/show, or a local view-key change)
+  // bumps an epoch so responses started for the old view can never write UI
+  // state after the switch.
+  private surfaceEpoch = 0;
+  private viewEpoch = 0;
+  private surfaceActive = true;
+  private documentHidden = false;
+  private viewIdentityKeys: string[];
+  private serverDataKeys = new Set<string>();
+  private lastAppliedDataVersion: number | null;
+  private enableStatePatches: boolean;
+  // Render pacing. A streaming method can emit dozens of state events per
+  // second; each one marks the view dirty, but the (expensive, synchronous)
+  // render pipeline runs at most once per animation frame. The first event of
+  // a frame still renders synchronously so DOM readers never observe stale
+  // output (see test/interimState.test.ts).
+  private renderRevision = 0;
+  private renderPending = false;
+  private renderFrameHandle: number | null = null;
+  private renderStartedInFrame = false;
+
+  constructor(config: BrowserRenderSDKConfig) {
+    this.config = config;
+    this.viewIdentityKeys = [...(config.viewIdentityKeys ?? ["view_mode"])];
+    this.lastAppliedDataVersion = typeof config.initialDataVersion === "number"
+      ? config.initialDataVersion
+      : null;
+    this.enableStatePatches = config.enableStatePatches !== false;
+    
+    this.contractLoader = new BrowserContractLoader();
+    this.contractLoader.loadContract(config.contractVersion, config.compatibilityProfileName);
+    
+    if (config.customComponentMap) {
+      for (const [k, v] of Object.entries(config.customComponentMap)) {
+        this.contractLoader.registerComponent(k, v);
+      }
+    }
+
+    this.viewStateStore = new ViewStateStore({}, config.contractVersion);
+    this.expressionEngine = new ExpressionEngine(config.enableLocalExpressionEvaluation);
+    this.eventBridge = new EventBridge(
+      this.viewStateStore, 
+      config.spaceId ?? "default-space",
+      config.contractVersion,
+      () => this.viewStateStore.getSnapshotId(),
+      config.serviceBridgeAdapter,
+      config.clientActionAdapter
+    );
+    
+    const adapter = config.renderAdapterType === "dom" 
+      ? new DOMRendererAdapter() 
+      : new DOMRendererAdapter(); // React adapter can be added similarly
+
+    this.renderKernel = new RenderKernel(
+      adapter,
+      this.viewStateStore,
+      this.expressionEngine,
+      (action) => this.triggerAction(action),
+      this.contractLoader.getComponentRegistry(),
+      config.fileUploadAdapter,
+      config.runtimeSnapshotId,
+    );
+
+    this.fallbackManager = new FallbackRenderManager();
+    this.compileFacade = new MCLCompileFacade();
+    this.styleRuntime = new StyleRuntime();
+    this.pollManager = new PollManager(
+      async (manifest) => {
+        const result = await this.triggerAction({
+          componentId: `poll:${manifest.poll_name}`,
+          eventName: manifest.target_method,
+          originatedFromUserGesture: false,
+        });
+        if (result._error) {
+          throw new Error(result._error.message || "Poll execution failed");
+        }
+      },
+      (manifest) => {
+        if (!manifest.stop_expression) {
+          return false;
+        }
+        const evaluated = this.expressionEngine.evaluate(
+          manifest.stop_expression,
+          this.viewStateStore.getState()
+        );
+        return Boolean(evaluated.resultValue);
+      }
+    );
+
+    this.styleRuntime.injectDefaultStyles();
+    this.documentHidden = typeof document !== "undefined" ? Boolean(document.hidden) : false;
+    if (typeof document !== "undefined" && document.addEventListener) {
+      this.visibilityListener = () => {
+        this.documentHidden = Boolean(document.hidden);
+        this.pollManager.handleVisibilityChange(this.documentHidden || !this.surfaceActive);
+      };
+      document.addEventListener("visibilitychange", this.visibilityListener);
+    }
+  }
+
+  public async loadSource(input: {
+    mclSourceText: string;
+    initialStateData?: Record<string, any>;
+    pageNamespace?: string;
+    styleText?: string;
+    pollManifests?: PollManifest[];
+    serverDataKeys?: string[];
+    initialDataVersion?: number;
+  }): Promise<Record<string, any>> {
+    // A source reload invalidates responses from the previous runtime tree.
+    this.actionSequence += 1;
+    this.surfaceEpoch += 1;
+    this.viewEpoch += 1;
+    this.serverDataKeys = new Set(input.serverDataKeys ?? []);
+    if (typeof input.initialDataVersion === "number") {
+      this.lastAppliedDataVersion = input.initialDataVersion;
+    }
+    this.fallbackManager.transitionTo("Loading");
+    this.diagnosticsList = [];
+    this.traceList = [];
+    this.latestRenderPatchList = [];
+    this.currentVirtualTree = null;
+    this.componentContextMap = {};
+    this.currentViewExport = undefined;
+    this.instanceComponentMap = {};
+    this.componentLockMap.clear();
+    this.viewStateStore.initialize(this.config.contractVersion, input.initialStateData ?? {});
+    this.currentPageNamespace = input.pageNamespace ?? "";
+    this.currentStyleText = input.styleText ?? "";
+
+    const { irTree, diagnostics } = await this.compileFacade.compile(input.mclSourceText);
+    this.diagnosticsList = diagnostics;
+    if (!irTree) {
+      this.fallbackManager.transitionTo("Error");
+      return { _status: "Error", diagnostics };
+    }
+
+    this.currentIrTree = irTree;
+    this.bindingGraph = this.renderKernel.getBindingGraph(this.currentIrTree);
+    this.fallbackManager.transitionTo("Ideal");
+    this.captureSuccessfulSnapshot();
+    this.registerPolls(input.pollManifests ?? []);
+    
+    if (this.container) {
+      this.styleRuntime.applyCompiledStyles(
+        this.container,
+        this.currentPageNamespace,
+        this.currentStyleText,
+      );
+      this.renderNow();
+    }
+
+    return { _status: "Ideal", diagnostics };
+  }
+
+  public async mountToContainer(container: HTMLElement): Promise<void> {
+    this.destroyRenderHost();
+    this.container = this.resolveMountContainer(container);
+    this.styleRuntime.applyCompiledStyles(
+      this.container,
+      this.currentPageNamespace,
+      this.currentStyleText,
+    );
+    
+    const state = this.fallbackManager.getCurrentState();
+    
+    if (state === "Loading") {
+      this.container.innerHTML = "<div>Loading...</div>";
+      return;
+    }
+
+    if (state === "Error") {
+      const errorUI = this.fallbackManager.renderErrorState({ message: "Failed to render." });
+      this.renderKernel.mount(this.container, errorUI);
+      return;
+    }
+
+    if (!this.currentIrTree) {
+      this.fallbackManager.transitionTo("Empty");
+      const emptyUI = this.fallbackManager.renderEmptyState();
+      this.renderKernel.mount(this.container, emptyUI);
+      return;
+    }
+
+    const result = this.renderKernel.mount(this.container, this.currentIrTree);
+    this.bindingGraph = result.bindingGraph;
+    this.latestRenderPatchList = result.renderPatchList;
+    this.refreshDerivedRuntimeView((result as any).virtualTree);
+    this.captureSuccessfulSnapshot();
+  }
+
+  public updateState(nextState: Record<string, any>): void {
+    const requestId = this.nextRequestId();
+    const actions = this.viewStateStore.updateState(nextState, "调试工具", requestId);
+    this.maybeBumpViewEpoch(actions);
+    const invalidatedBindingIdList = this.resolveInvalidatedBindings(actions);
+    this.fallbackManager.transitionTo("Ideal");
+    this.requestRender();
+    // A full state hand-off (data refresh / host-driven update) is rare and the
+    // caller usually measures right after; apply it before returning.
+    this.flushRenderNow();
+    this.recordTrace({
+      requestId,
+      eventActionSummary: { eventName: "updateState" },
+      stateChangeActionList: actions,
+      invalidatedBindingIdList,
+      finalUiState: "Ideal",
+    });
+  }
+
+  /**
+   * Apply only server-owned data keys.  Host data refreshes must never touch
+   * page state such as view_mode/detail_id/modal.
+   */
+  public applyServerData(nextState: Record<string, any>, dataVersion?: number): void {
+    if (
+      this.lastAppliedDataVersion !== null
+      && typeof dataVersion === "number"
+      && dataVersion < this.lastAppliedDataVersion
+    ) {
+      return;
+    }
+    const patch: Record<string, any> = {};
+    for (const key of this.serverDataKeys) {
+      if (Object.prototype.hasOwnProperty.call(nextState, key)) {
+        patch[key] = nextState[key];
+      }
+    }
+    if (typeof dataVersion === "number") {
+      this.lastAppliedDataVersion = Math.max(this.lastAppliedDataVersion ?? dataVersion, dataVersion);
+    }
+    if (!Object.keys(patch).length) {
+      return;
+    }
+    const requestId = this.nextRequestId();
+    const actions = this.viewStateStore.applyStatePatch(
+      patch,
+      [],
+      "服务回写",
+      requestId,
+      undefined,
+      this.serverDataKeys,
+    );
+    if (!actions.length) {
+      return;
+    }
+    this.resolveInvalidatedBindings(actions);
+    this.fallbackManager.transitionTo("Ideal");
+    this.requestRender();
+    this.flushRenderNow();
+  }
+
+  public setServerDataKeys(keys: string[]): void {
+    this.serverDataKeys = new Set(keys ?? []);
+  }
+
+  public setSurfaceActive(active: boolean): void {
+    if (this.surfaceActive === active) {
+      return;
+    }
+    this.surfaceActive = active;
+    this.surfaceEpoch += 1;
+    this.pollManager.handleVisibilityChange(this.documentHidden || !active);
+    if (active) {
+      this.requestRender();
+    }
+  }
+
+  private maybeBumpViewEpoch(actions: StateChangeAction[]): void {
+    if (!actions.length || !this.viewIdentityKeys.length) {
+      return;
+    }
+    const viewKeys = new Set(this.viewIdentityKeys);
+    for (const action of actions) {
+      const rootKey = String(action.targetFieldPath || "").split(".")[0];
+      if (viewKeys.has(rootKey)) {
+        this.viewEpoch += 1;
+        return;
+      }
+    }
+  }
+
+  private updateAppliedDataVersion(dataVersion?: number): void {
+    if (typeof dataVersion !== "number") {
+      return;
+    }
+    this.lastAppliedDataVersion = Math.max(this.lastAppliedDataVersion ?? dataVersion, dataVersion);
+  }
+
+  /**
+   * A stale response may still carry newer space data, but must never change
+   * page/UI state.  Only server-owned data keys are eligible.
+   */
+  private applyStaleDataPatch(
+    result: {
+      stateUpdate?: Record<string, any>;
+      stateRemovedKeys?: string[];
+      dataVersion?: number;
+    },
+    componentInstanceKey?: string,
+  ): void {
+    if (!this.enableStatePatches) {
+      return;
+    }
+    if (!result.stateUpdate && !result.stateRemovedKeys?.length) {
+      return;
+    }
+    if (typeof result.dataVersion !== "number") {
+      return;
+    }
+    if (
+      this.lastAppliedDataVersion !== null
+      && result.dataVersion < this.lastAppliedDataVersion
+    ) {
+      return;
+    }
+    const actions = this.viewStateStore.applyStatePatch(
+      result.stateUpdate ?? {},
+      result.stateRemovedKeys ?? [],
+      "服务回写",
+      this.nextRequestId(),
+      componentInstanceKey,
+      this.serverDataKeys,
+    );
+    if (!actions.length) {
+      return;
+    }
+    this.resolveInvalidatedBindings(actions);
+    this.updateAppliedDataVersion(result.dataVersion);
+    this.fallbackManager.transitionTo("Ideal");
+    this.requestRender();
+  }
+
+  private rollbackOptimisticIfUnchanged(
+    optimisticState: Record<string, any> | null,
+    optimisticPreviousState: Record<string, any> | null,
+    requestId: string,
+    componentInstanceKey?: string,
+    errorMessage?: string,
+  ): void {
+    if (!optimisticState || !optimisticPreviousState) {
+      return;
+    }
+    const current = this.viewStateStore.getState();
+    const rollback: Record<string, any> = {};
+    for (const key of Object.keys(optimisticState)) {
+      if (!this.viewStateStore.isSameValue(current[key], optimisticState[key])) {
+        continue;
+      }
+      rollback[key] = optimisticPreviousState[key];
+    }
+    if (Object.prototype.hasOwnProperty.call(optimisticState, "detail_loading")) {
+      if (this.viewStateStore.isSameValue(current.detail_loading, optimisticState.detail_loading)) {
+        rollback.detail_loading = false;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(optimisticState, "detail_error")) {
+      if (this.viewStateStore.isSameValue(current.detail_error, optimisticState.detail_error)) {
+        rollback.detail_error = errorMessage || "Unable to refresh the selected target details.";
+      }
+    }
+    if (!Object.keys(rollback).length) {
+      return;
+    }
+    const actions = this.viewStateStore.updateState(
+      rollback,
+      "服务回写",
+      requestId,
+      componentInstanceKey,
+      "medium",
+    );
+    this.maybeBumpViewEpoch(actions);
+  }
+
+  public setRuntimeSnapshotId(runtimeSnapshotId: string): void {
+    // A server recompile may change the snapshot id without changing the MCL
+    // source (for example, when the workspace etag changes). Keep the mounted
+    // runtime and only update the invocation/stream identity.
+    this.config.runtimeSnapshotId = runtimeSnapshotId;
+    this.renderKernel.setRuntimeSnapshotId(runtimeSnapshotId);
+  }
+
+  public syncViewport(viewport: any): void {
+    if (this.iframeRenderHost) {
+      this.iframeRenderHost.syncViewport(viewport);
+      this.renderHostSnapshot = this.iframeRenderHost.getSnapshot();
+      return;
+    }
+    if (!this.container) {
+      return;
+    }
+    this.container.style.width = "100%";
+    this.container.style.minWidth = "100%";
+    this.container.style.minHeight = `${Math.max(viewport.viewportHeight || 0, 1)}px`;
+    this.container.style.overflowX = viewport.allowInternalScroll ? "auto" : "hidden";
+    this.container.style.overflowY = viewport.allowInternalScroll ? "auto" : "hidden";
+  }
+
+  public async triggerAction(action: RuntimeActionRequest): Promise<Record<string, any>> {
+    const requestId = this.nextRequestId();
+    const shouldLock = this.shouldLockComponentAction(action.componentId);
+    if (shouldLock && this.componentLockMap.has(action.componentId)) {
+      return {
+        _error: {
+          code: "MCL-BUTTON-LOCKED",
+          message: "当前按钮正在执行中，请等待上一次操作完成后再点击。",
+        },
+        requestId,
+        _blockedByMutex: true,
+      };
+    }
+    const actionSequence = ++this.actionSequence;
+    const responseSurfaceEpoch = this.surfaceEpoch;
+    const responseViewEpoch = this.viewEpoch;
+    if (shouldLock) {
+      this.beginComponentExecution(action.componentId, requestId);
+    }
+    const optimisticState = this.extractOptimisticState(action.parameters);
+    const optimisticPreviousState = optimisticState
+      ? this.captureStateShape(optimisticState)
+      : null;
+    const serviceParameters = this.stripActionMeta(action.parameters);
+    const componentContextMap = this.buildComponentContextMap();
+    const interimPrevious = new Map<string, { existed: boolean; value: any }>();
+    let streamRequestId: string | null = null;
+    let lastStreamSequence = 0;
+    const onInterimState = (event: import("./types").InterimStateEvent) => {
+      if (actionSequence !== this.actionSequence ||
+          responseSurfaceEpoch !== this.surfaceEpoch ||
+          responseViewEpoch !== this.viewEpoch ||
+          (this.config.runtimeSnapshotId && event.snapshotId !== this.config.runtimeSnapshotId) ||
+          (streamRequestId !== null && event.requestId !== streamRequestId) ||
+          event.eventSequence <= lastStreamSequence) return;
+      streamRequestId = event.requestId;
+      lastStreamSequence = event.eventSequence;
+      if (!interimPrevious.has(event.rootKey)) {
+        const current = this.viewStateStore.getState();
+        interimPrevious.set(event.rootKey, {
+          existed: Object.prototype.hasOwnProperty.call(current, event.rootKey),
+          value: current[event.rootKey] === undefined ? undefined : JSON.parse(JSON.stringify(current[event.rootKey])),
+        });
+      }
+      // Interim values were just parsed from the server event: nobody else
+      // holds a reference, so the store can own them without cloning.
+      this.viewStateStore.replaceRootState(
+        event.rootKey, event.value, event.deleted, "脚本方法", requestId, action.componentId, true
+      );
+      this.requestRender();
+    };
+    try {
+      if (optimisticState) {
+        this.viewStateStore.updateState(
+          optimisticState,
+          "用户输入",
+          requestId,
+          action.componentId,
+          "low"
+        );
+        this.requestRender(false);
+      }
+      const result = await this.eventBridge.triggerAction(
+        action.componentId,
+        action.eventName,
+        serviceParameters,
+        componentContextMap,
+        requestId,
+        action.originatedFromUserGesture === true,
+        onInterimState
+      );
+      if (result.isSuccess) {
+        // Older responses must not overwrite the newest page state.  Data is
+        // allowed to merge when its revision is not older, but UI state never
+        // is.  They still settle normally so component mutexes can be released.
+        const stale = actionSequence !== this.actionSequence
+          || responseSurfaceEpoch !== this.surfaceEpoch
+          || responseViewEpoch !== this.viewEpoch;
+        if (stale) {
+          this.applyStaleDataPatch(result, action.componentId);
+          this.rollbackOptimisticIfUnchanged(
+            optimisticState,
+            optimisticPreviousState,
+            result.requestId,
+            action.componentId,
+          );
+          return result.stateUpdate ?? {};
+        }
+        const actions = result.stateUpdate
+          ? (this.enableStatePatches
+              ? this.viewStateStore.applyStatePatch(
+                  result.stateUpdate,
+                  result.stateRemovedKeys ?? [],
+                  "服务回写",
+                  result.requestId,
+                  action.componentId,
+                )
+              : (result.streamed
+                  ? this.viewStateStore.replacePageState(
+                      result.stateUpdate,
+                      "服务回写",
+                      result.requestId,
+                      action.componentId,
+                    )
+                  : this.viewStateStore.updateState(
+                      result.stateUpdate,
+                      "服务回写",
+                      result.requestId,
+                      action.componentId,
+                      "medium",
+                    )))
+          : [];
+        this.maybeBumpViewEpoch(actions);
+        this.updateAppliedDataVersion(result.dataVersion);
+        const invalidatedBindingIdList = this.resolveInvalidatedBindings(actions);
+        this.fallbackManager.transitionTo("Ideal");
+        this.requestRender();
+        this.recordTrace({
+          requestId: result.requestId,
+          eventActionSummary: action,
+          stateChangeActionList: actions,
+          invalidatedBindingIdList,
+          serviceCallSummary: { fallbackActionList: result.fallbackActionList },
+          finalUiState: "Ideal",
+        });
+        return result.stateUpdate ?? {};
+      }
+      if (action.componentId === "__page_init__" &&
+          result.structuredError?.code === "METHOD_NOT_FOUND") {
+        return { _error: result.structuredError, requestId: result.requestId };
+      }
+      this.pushDiagnostic({
+        severity: "Warning",
+        code: result.structuredError?.code ?? "ACTION_FAILED",
+        message: result.structuredError?.message ?? "Action failed",
+      });
+      this.recordTrace({
+        requestId: result.requestId,
+        eventActionSummary: action,
+        stateChangeActionList: [],
+        invalidatedBindingIdList: [],
+        serviceCallSummary: { fallbackActionList: result.fallbackActionList },
+        finalUiState: "Partial",
+      });
+      const staleFailure = actionSequence !== this.actionSequence
+        || responseSurfaceEpoch !== this.surfaceEpoch
+        || responseViewEpoch !== this.viewEpoch;
+      if (staleFailure) {
+        this.rollbackOptimisticIfUnchanged(
+          optimisticState,
+          optimisticPreviousState,
+          result.requestId,
+          action.componentId,
+        );
+        return {
+          _error: result.structuredError,
+          _fallbacks: result.fallbackActionList,
+          requestId: result.requestId,
+          _blockedByMutex: result.blockedByMutex,
+        };
+      }
+      for (const [rootKey, previous] of interimPrevious) {
+        this.viewStateStore.replaceRootState(
+          rootKey, previous.value, !previous.existed, "服务回写", requestId, action.componentId
+        );
+      }
+      if (interimPrevious.size && this.currentIrTree) {
+        this.requestRender();
+      }
+      if (result.reconciledState && result.stateUpdate) {
+        const reconciledActions = this.viewStateStore.applyStatePatch(
+          result.stateUpdate,
+          result.stateRemovedKeys ?? [],
+          "服务回写",
+          result.requestId,
+          action.componentId,
+        );
+        this.maybeBumpViewEpoch(reconciledActions);
+        this.updateAppliedDataVersion(result.dataVersion);
+        this.requestRender();
+      }
+      if (optimisticState && optimisticPreviousState) {
+        this.rollbackOptimisticIfUnchanged(
+          optimisticState,
+          optimisticPreviousState,
+          result.requestId,
+          action.componentId,
+          result.structuredError?.message,
+        );
+        this.requestRender(false);
+      }
+      if (result.structuredError) {
+        this.fallbackManager.transitionTo("Partial");
+        if (this.container && this.currentIrTree) {
+          const partialUI = this.fallbackManager.renderPartialState(
+            result.structuredError.message || "Action failed", 
+            this.currentIrTree
+          );
+          const partialResult = this.renderKernel.update(partialUI);
+          this.latestRenderPatchList = partialResult.renderPatchList;
+          this.refreshDerivedRuntimeView((partialResult as any).virtualTree);
+        }
+      }
+      return {
+        _error: result.structuredError,
+        _fallbacks: result.fallbackActionList,
+        requestId: result.requestId,
+        _blockedByMutex: result.blockedByMutex,
+      };
+    } finally {
+      if (shouldLock) {
+        this.finishComponentExecution(action.componentId, requestId);
+      }
+      // The caller may inspect the DOM as soon as this promise settles.
+      this.flushRenderNow();
+    }
+  }
+
+  private extractOptimisticState(parameters?: Record<string, any>): Record<string, any> | null {
+    const rawState = parameters?.__mclOptimisticState;
+    if (!rawState || typeof rawState !== "object" || Array.isArray(rawState)) {
+      return null;
+    }
+    return { ...rawState };
+  }
+
+  private captureStateShape(shape: Record<string, any>): Record<string, any> {
+    const currentState = this.viewStateStore.getState();
+    return Object.fromEntries(
+      Object.keys(shape).map((key) => [
+        key,
+        this.captureStateValue(currentState[key], shape[key]),
+      ])
+    );
+  }
+
+  private captureStateValue(currentValue: any, shape: any): any {
+    if (!shape || typeof shape !== "object" || Array.isArray(shape)) {
+      return this.cloneValue(currentValue);
+    }
+    return Object.fromEntries(
+      Object.keys(shape).map((key) => [
+        key,
+        this.captureStateValue(currentValue?.[key], shape[key]),
+      ])
+    );
+  }
+
+  private cloneValue<T>(value: T): T {
+    if (value === undefined) return value;
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  private stripActionMeta(parameters?: Record<string, any>): Record<string, any> {
+    if (!parameters) {
+      return {};
+    }
+    const nextParameters = { ...parameters };
+    delete nextParameters.__mclOptimisticState;
+    return nextParameters;
+  }
+
+  public registerPolls(manifests: PollManifest[]): void {
+    this.pollManager.register(manifests);
+  }
+
+  public startPoll(pollName: string): void {
+    this.pollManager.start(pollName);
+  }
+
+  public pausePoll(pollName: string): void {
+    this.pollManager.pause(pollName);
+  }
+
+  public async runPollOnce(pollName: string): Promise<void> {
+    await this.pollManager.runOnce(pollName);
+  }
+
+  public getSnapshot(): BrowserRuntimeSnapshot {
+    // A reader must never observe a view that is still waiting for its frame.
+    this.flushRenderNow();
+    const pageStore = this.viewStateStore.getSnapshot();
+    return {
+      uiState: this.fallbackManager.getCurrentState(),
+      overall_status: this.fallbackManager.getCurrentState(),
+      snapshotId: pageStore.snapshotId,
+      snapshot_id: pageStore.snapshotId,
+      contractVersion: this.config.contractVersion,
+      pageStore,
+      viewState: pageStore.pageState,
+      bindingGraph: this.bindingGraph,
+      traceList: this.traceList,
+      latestRenderPatchList: this.latestRenderPatchList,
+      diagnostics: this.diagnosticsList,
+      irTree: this.currentIrTree,
+      pollRuntimeMap: this.pollManager.getStateMap(),
+      lastSuccessfulSnapshot: this.fallbackManager.getFallbackSnapshot(),
+      componentContextMap: this.buildComponentContextMap(),
+      viewExport: this.currentViewExport,
+      renderHostSnapshot: this.getHostSnapshot(),
+    };
+  }
+
+  public async waitForStableViewSnapshot(options: StableViewWaitOptions = {}): Promise<StableViewCapture> {
+    const quietMs = Math.max(50, options.quietMs ?? 300);
+    const timeoutMs = Math.max(quietMs, options.timeoutMs ?? 8000);
+    const sampleMs = Math.max(16, options.sampleMs ?? 50);
+    const startedAt = Date.now();
+    let stableSince = startedAt;
+    let previousSignature = "";
+    let latest: StableViewSnapshot | undefined;
+
+    while (Date.now() - startedAt <= timeoutMs) {
+      // Apply a coalesced render before sampling so the export matches the DOM.
+      this.flushRenderNow();
+      // Do not rebuild the whole runtime snapshot (component context map + view
+      // export) on every sample: this loop runs every 50ms while an Agent turn
+      // waits for the view to settle, and it used to deep-clone the page state
+      // and JSON.stringify the whole view tree each time.
+      latest = this.currentViewExport;
+      const busy = this.componentLockMap.size > 0 || this.pollManager.hasInFlightRequest();
+      const hostReady = !this.iframeRenderHost || this.getHostSnapshot()?.state === "ready";
+      const signature = latest
+        ? `${this.viewStateStore.getMutationVersion()}:${this.renderRevision}`
+        : "";
+      if (!busy && hostReady && latest?.view_tree && signature === previousSignature) {
+        if (Date.now() - stableSince >= quietMs) {
+          return {
+            snapshot: latest,
+            renderedMcl: serializeStableViewToMcl(latest),
+            stable: true,
+            stabilizationLogs: [`view remained stable for ${quietMs}ms`],
+          };
+        }
+      } else {
+        stableSince = Date.now();
+        previousSignature = signature;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, sampleMs));
+    }
+
+    latest = this.currentViewExport ?? {
+      status: "Error",
+      snapshot_id: this.viewStateStore.getSnapshotId(),
+      stripped_fields: ["class"],
+      view_tree: null,
+      component_context_map: {},
+    };
+    const partial: StableViewSnapshot = {
+      ...latest,
+      status: latest.status === "Error" ? "Error" : "Partial",
+    };
+    return {
+      snapshot: partial,
+      renderedMcl: serializeStableViewToMcl(partial),
+      stable: false,
+      stabilizationLogs: [`view did not stabilize within ${timeoutMs}ms`],
+    };
+  }
+
+  public getHostSnapshot(): any {
+    return this.renderHostSnapshot;
+  }
+
+  public getViewComponent(componentId: string): RuntimeComponentHandle | null {
+    return this.componentContextMap[componentId] ?? null;
+  }
+
+  public getDiagnosticsList(): Array<Record<string, any>> {
+    return this.diagnosticsList;
+  }
+
+  public destroy(): void {
+    // Do not allow a response from a destroyed runtime to mutate cleared state.
+    this.actionSequence += 1;
+    this.surfaceEpoch += 1;
+    this.viewEpoch += 1;
+    this.surfaceActive = false;
+    this.cancelFrameBoundary();
+    this.renderPending = false;
+    this.renderStartedInFrame = false;
+    this.pollManager.destroy();
+    if (typeof document !== "undefined" && this.visibilityListener) {
+      document.removeEventListener("visibilitychange", this.visibilityListener);
+    }
+    this.renderKernel.unmount();
+    this.styleRuntime.cleanup(this.container);
+    this.destroyRenderHost();
+    this.viewStateStore.clear();
+    this.container = null;
+    this.currentIrTree = null;
+    this.currentVirtualTree = null;
+    this.componentContextMap = {};
+    this.currentViewExport = undefined;
+    this.instanceComponentMap = {};
+    this.componentLockMap.clear();
+    this.renderHostSnapshot = null;
+  }
+
+  private renderIntoMountedContainer(): RenderPatch[] {
+    if (!this.container || !this.currentIrTree) {
+      return [];
+    }
+    const result = mclPerf.measure("sdk.renderIntoMountedContainer", () => {
+      const rendered = this.renderKernel.update(this.currentIrTree);
+      this.bindingGraph = rendered.bindingGraph;
+      this.refreshDerivedRuntimeView((rendered as any).virtualTree);
+      this.captureSuccessfulSnapshot();
+      return rendered;
+    });
+    this.renderRevision += 1;
+    this.viewStateStore.markViewSnapshot(this.viewStateStore.getSnapshotId());
+    return result.renderPatchList;
+  }
+
+  /** Render immediately, bypassing the frame budget. */
+  private renderNow(): RenderPatch[] {
+    this.renderPending = false;
+    const patches = this.renderIntoMountedContainer();
+    this.latestRenderPatchList = patches;
+    return patches;
+  }
+
+  /**
+   * Mark the view dirty. The first dirty mark of a frame renders synchronously
+   * (so a caller that inspects the DOM right after writing state sees the new
+   * output); any further mark in the same frame is coalesced into the next
+   * animation frame.
+   */
+  private requestRender(immediate = true): void {
+    if (!this.container || !this.currentIrTree) {
+      this.latestRenderPatchList = [];
+      return;
+    }
+    if (immediate && !this.renderStartedInFrame) {
+      this.renderStartedInFrame = true;
+      this.renderNow();
+      this.scheduleFrameBoundary();
+      return;
+    }
+    this.renderPending = true;
+    this.scheduleFrameBoundary();
+    mclPerf.increment("render.coalesced");
+  }
+
+  /** Apply any coalesced render synchronously. */
+  private flushRenderNow(): void {
+    this.cancelFrameBoundary();
+    this.renderStartedInFrame = false;
+    if (this.renderPending && this.container && this.currentIrTree) {
+      this.renderPending = false;
+      this.renderStartedInFrame = true;
+      this.renderNow();
+      this.scheduleFrameBoundary();
+    }
+  }
+
+  private scheduleFrameBoundary(): void {
+    if (this.renderFrameHandle !== null) {
+      return;
+    }
+    const requestFrame = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame
+      : (callback: FrameRequestCallback): number =>
+          setTimeout(() => callback(Date.now()), 0) as unknown as number;
+    this.renderFrameHandle = requestFrame(() => {
+      this.renderFrameHandle = null;
+      this.renderStartedInFrame = false;
+      if (this.renderPending && this.container && this.currentIrTree) {
+        this.renderPending = false;
+        this.renderNow();
+        this.scheduleFrameBoundary();
+      }
+    });
+  }
+
+  private cancelFrameBoundary(): void {
+    if (this.renderFrameHandle === null) {
+      return;
+    }
+    const cancelFrame = typeof cancelAnimationFrame === "function"
+      ? cancelAnimationFrame
+      : clearTimeout;
+    cancelFrame(this.renderFrameHandle);
+    this.renderFrameHandle = null;
+  }
+
+  private resolveInvalidatedBindings(actions: StateChangeAction[]): string[] {
+    const graph = this.bindingGraph.length > 0
+      ? this.bindingGraph
+      : this.currentIrTree
+        ? this.renderKernel.getBindingGraph(this.currentIrTree)
+        : [];
+    const changedPaths = actions.map((action) => action.targetFieldPath);
+    return graph
+      .filter((binding) =>
+        binding.dependencyFieldPaths.some((dependency) =>
+          changedPaths.some((changedPath) => this.isPathAffected(dependency, changedPath))
+        )
+      )
+      .map((binding) => binding.bindingId);
+  }
+
+  private isPathAffected(dependency: string, changedPath: string): boolean {
+    return (
+      dependency === changedPath ||
+      dependency.startsWith(`${changedPath}.`) ||
+      changedPath.startsWith(`${dependency}.`)
+    );
+  }
+
+  private recordTrace(input: {
+    requestId: string;
+    eventActionSummary?: Record<string, any>;
+    stateChangeActionList: StateChangeAction[];
+    invalidatedBindingIdList: string[];
+    serviceCallSummary?: Record<string, any>;
+    finalUiState: UIState;
+  }): void {
+    this.traceList.push({
+      traceId: `trace-${Math.random().toString(16).slice(2, 10)}`,
+      requestId: input.requestId,
+      snapshotId: this.viewStateStore.getSnapshotId(),
+      eventActionSummary: input.eventActionSummary,
+      stateChangeActionList: input.stateChangeActionList,
+      invalidatedBindingIdList: input.invalidatedBindingIdList,
+      renderPatchList: this.latestRenderPatchList,
+      serviceCallSummary: input.serviceCallSummary,
+      finalUiState: input.finalUiState,
+    });
+    this.traceList = this.traceList.slice(-30);
+  }
+
+  private captureSuccessfulSnapshot(): void {
+    this.fallbackManager.saveSnapshot({
+      snapshotId: this.viewStateStore.getSnapshotId(),
+      viewState: this.viewStateStore.getState(),
+      uiState: this.fallbackManager.getCurrentState(),
+      latestRenderPatchList: this.latestRenderPatchList,
+    });
+  }
+
+  private shouldLockComponentAction(componentInstanceKey: string): boolean {
+    const component = this.instanceComponentMap[componentInstanceKey];
+    return (component?.renderRole ?? component?.componentName) === "button";
+  }
+
+  private beginComponentExecution(componentInstanceKey: string, requestId: string): void {
+    this.componentLockMap.set(componentInstanceKey, requestId);
+    this.viewStateStore.writeComponentState(
+      componentInstanceKey,
+      {
+        isExecuting: true,
+        isDisabled: true,
+        lastRequestId: requestId,
+      },
+      "脚本方法",
+      requestId,
+      "medium"
+    );
+    this.requestRender(false);
+  }
+
+  private finishComponentExecution(componentInstanceKey: string, requestId: string): void {
+    if (this.componentLockMap.get(componentInstanceKey) !== requestId) {
+      return;
+    }
+    this.componentLockMap.delete(componentInstanceKey);
+    this.viewStateStore.writeComponentState(
+      componentInstanceKey,
+      {
+        isExecuting: false,
+        isDisabled: false,
+        lastRequestId: requestId,
+      },
+      "脚本方法",
+      requestId,
+      "medium"
+    );
+    this.requestRender(false);
+  }
+
+  private buildComponentContextMap(): Record<string, RuntimeComponentHandle> {
+    if (!this.currentVirtualTree) {
+      this.componentContextMap = {};
+      this.currentViewExport = {
+        status: this.fallbackManager.getCurrentState() === "Error" ? "Error" : "Partial",
+        snapshot_id: this.viewStateStore.getSnapshotId(),
+        stripped_fields: ["class"],
+        view_tree: null,
+        component_context_map: {},
+      };
+      return this.componentContextMap;
+    }
+    const nextMap: Record<string, RuntimeComponentHandle> = {};
+    const nextInstanceMap: Record<string, { componentName: string; renderRole?: string; componentId?: string }> = {};
+    const viewTree = this.buildViewExportNode(this.currentVirtualTree, nextMap, nextInstanceMap);
+    // Conditional inputs are unmounted in preview/detail modes. Drop their
+    // transient DOM state so the next mount is initialized from the latest
+    // server-backed value instead of stale content from a previously edited note.
+    this.viewStateStore.pruneComponentState(Object.keys(nextInstanceMap));
+    this.componentContextMap = nextMap;
+    this.instanceComponentMap = nextInstanceMap;
+    this.currentViewExport = {
+      status: this.fallbackManager.getCurrentState() === "Error"
+        ? "Error"
+        : this.fallbackManager.getCurrentState() === "Partial"
+          ? "Partial"
+          : "Ideal",
+      snapshot_id: this.viewStateStore.getSnapshotId(),
+      stripped_fields: ["class"],
+      view_tree: viewTree,
+      component_context_map: nextMap,
+    };
+    return this.componentContextMap;
+  }
+
+  private refreshDerivedRuntimeView(virtualTree: any): void {
+    this.currentVirtualTree = virtualTree;
+    this.buildComponentContextMap();
+  }
+
+  private buildViewExportNode(
+    node: any,
+    componentMap: Record<string, RuntimeComponentHandle>,
+    instanceMap: Record<string, { componentName: string; renderRole?: string; componentId?: string }>
+  ): any {
+    if (node === null || node === undefined) {
+      return null;
+    }
+    if (typeof node === "string" || typeof node === "number") {
+      return {
+        component_type: "text",
+        text: String(node),
+        rendered_attributes: {},
+        child_nodes: [],
+      };
+    }
+    const props = this.sanitizeProps(node.props ?? {});
+    const componentId = typeof props.id === "string" ? props.id : undefined;
+    const componentName = String(node.componentName || node.tag || "div");
+    const componentState = this.viewStateStore.getComponentState(node.instanceKey);
+    const childNodes = Array.isArray(node.children)
+      ? node.children
+          .map((child: any) => this.buildViewExportNode(child, componentMap, instanceMap))
+          .filter((child: any) => child !== null)
+      : [];
+    const directChildIds = childNodes
+      .map((child: any) => child?.id)
+      .filter((childId: any): childId is string => Boolean(childId));
+    const text = this.collectDirectText(node.children ?? []);
+    // Input components must expose their rendered initial value even before the
+    // user fires an input/change event. Otherwise an external submit button
+    // sends `undefined` for untouched fields and backend form handlers receive
+    // None instead of the value currently visible in the UI.
+    const inputContext =
+      componentState.input_context !== undefined
+        ? componentState.input_context
+        : props.input_context !== undefined
+          ? props.input_context
+          : props.value;
+    instanceMap[node.instanceKey] = {
+      componentName,
+      renderRole: node.renderRole,
+      componentId,
+    };
+    if (componentId) {
+      componentMap[componentId] = {
+        id: componentId,
+        component_name: componentName,
+        text,
+        class: props.class ?? null,
+        input_context: inputContext,
+        value: inputContext,
+        attributes: props,
+        child_component_ids: directChildIds,
+        is_disabled: Boolean(props.disabled || componentState.isDisabled || componentState.isExecuting),
+        is_executing: Boolean(componentState.isExecuting),
+        last_request_id: componentState.lastRequestId,
+        instance_key: node.instanceKey,
+      };
+    }
+    const renderedAttributes = { ...props };
+    delete renderedAttributes.class;
+    return {
+      component_type: componentName,
+      id: componentId,
+      text,
+      input_context: inputContext,
+      rendered_attributes: renderedAttributes,
+      child_nodes: childNodes,
+    };
+  }
+
+  private sanitizeProps(props: Record<string, any>): Record<string, any> {
+    return Object.fromEntries(
+      Object.entries(props).filter(([key, value]) => {
+        if (typeof value === "function") {
+          return false;
+        }
+        if (key.startsWith("__")) {
+          return false;
+        }
+        if (key === "data-mcl-instance-key") {
+          return false;
+        }
+        return true;
+      })
+    );
+  }
+
+  private collectDirectText(children: any[]): string | undefined {
+    const text = (children ?? [])
+      .filter((child) => typeof child === "string" || typeof child === "number")
+      .map((child) => String(child))
+      .join("")
+      .trim();
+    return text || undefined;
+  }
+
+  private pushDiagnostic(diagnostic: Record<string, any>): void {
+    this.diagnosticsList = [...this.diagnosticsList, diagnostic];
+  }
+
+  private nextRequestId(): string {
+    return `req-${Math.random().toString(16).slice(2, 10)}`;
+  }
+
+  private resolveMountContainer(container: HTMLElement): HTMLElement {
+    if (this.config.renderAdapterType !== "iframe") {
+      this.renderHostSnapshot = null;
+      return container;
+    }
+    this.iframeRenderHost = new IframeRenderHost(
+      this.config.renderHostConfig,
+      (event) => {
+        this.renderHostSnapshot = event.hostSnapshot;
+        this.config.onHostLifecycleEvent?.(event);
+      },
+    );
+    const mountContainer = this.iframeRenderHost.mount(container);
+    this.renderHostSnapshot = this.iframeRenderHost.getSnapshot();
+    return mountContainer;
+  }
+
+  private destroyRenderHost(): void {
+    if (!this.iframeRenderHost) {
+      return;
+    }
+    this.iframeRenderHost.destroy();
+    this.iframeRenderHost = null;
+  }
+}
