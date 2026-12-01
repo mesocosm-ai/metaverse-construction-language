@@ -52,6 +52,10 @@ class UnifiedScheduleRegisterRequest(BaseModel):
 class UnifiedScheduleCreateRequest(BaseModel):
     snapshot_id: str
     task_definition: ScheduleManifest
+    # Callers that create a task on behalf of a user (for example a package
+    # import) may ask for it to start paused. ``None`` keeps the historical
+    # behaviour of creating an enabled task.
+    initial_status: Optional[ScheduleStatus] = None
 
 
 class UnifiedScheduleTaskActionRequest(BaseModel):
@@ -175,7 +179,11 @@ class GatewayService:
         self,
         req: UnifiedScheduleCreateRequest,
     ) -> UnifiedScheduleMutationResponse:
-        task = self.schedule_service.create_runtime_task(req.snapshot_id, req.task_definition)
+        task = self.schedule_service.create_runtime_task(
+            req.snapshot_id,
+            req.task_definition,
+            initial_status=req.initial_status,
+        )
         return UnifiedScheduleMutationResponse(is_success=True, task_definition=task)
 
     def update_schedule_task(

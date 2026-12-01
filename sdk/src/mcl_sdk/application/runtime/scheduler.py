@@ -79,13 +79,22 @@ class ScheduleService:
             self.schedule_repo.delete_task(task.task_id)
         return saved
 
-    def create_runtime_task(self, snapshot_id: str, task: ScheduleManifest) -> ScheduleManifest:
+    def create_runtime_task(
+        self,
+        snapshot_id: str,
+        task: ScheduleManifest,
+        initial_status: Optional[ScheduleStatus] = None,
+    ) -> ScheduleManifest:
         runtime_task = copy.deepcopy(task)
         if runtime_task.execution_target_type == ScheduleExecutionTargetType.MCS_SERVICE_METHOD:
             runtime_task.snapshot_id = snapshot_id
         runtime_task.allow_manual_edit = True
         runtime_task.source_type = ScheduleSourceType.RUNTIME
-        runtime_task.status = ScheduleStatus.ENABLED
+        runtime_task.status = initial_status or ScheduleStatus.ENABLED
+        if runtime_task.status != ScheduleStatus.ENABLED:
+            # A paused task must not become due: the scanner only fires tasks
+            # whose status is ENABLED and whose next_trigger_at has passed.
+            runtime_task.next_trigger_at = None
         runtime_task.version += 1
         return self.schedule_repo.save_task(runtime_task)
 
