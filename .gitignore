@@ -12,7 +12,6 @@ dist/
 
 # Node
 node_modules/
-host/lib/types/*.tsbuildinfo
 browser/lib/
 browser/.cache/
 
