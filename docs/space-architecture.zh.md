@@ -61,3 +61,15 @@ MCL SDK 不拥有 Space 数据库。它只定义 Space 的**选择语义**、**�
 3. 用同一个 `id` 作为 MCL 运行时的 `workspaceId`。
 4. 文件与运行时目录使用唯一 `path`，不要使用显示名。
 5. 只允许一个 Space 的客户端应在 API 层拒绝多绑定；SDK 本身保持 N 个。
+
+
+## 多级页面
+
+一个 Space 可以有多个页面：`main.mcl` 是 `/`，其余 `.mcl` 的相对路径就是路由。
+参考宿主已经按文件树派生产出页面索引：
+
+- `GET /api/space/spaces/{id}/runtime/start` 返回 `entry` 与 `pages`（route、source_path、title）。
+- `GET /api/space/spaces/{id}/runtime/page?route=/sub_pages/kb` 返回单页产物，按 `source_hash` 缓存。
+- `POST .../runtime/invoke` 接受 `route`，方法内可用 `self.route`。
+
+页面导航由 `self.navigate/back/replace` 发起的客户端动作表达，宿主负责 URL 与历史。

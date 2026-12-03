@@ -320,8 +320,11 @@ export class DOMRendererAdapter implements RendererAdapter {
     if (payload.dangerouslySetInnerHTML !== undefined && el.innerHTML !== payload.dangerouslySetInnerHTML) {
       el.innerHTML = payload.dangerouslySetInnerHTML;
     }
-    if (payload.chartSpec !== undefined && el.hasAttribute("data-mcl-chart")) {
-      this.renderChart(el, payload.chartSpec);
+    if (payload.chartSpec !== undefined) {
+      // A skeleton div can be upgraded in place into a chart container: the
+      // old condition required data-mcl-chart to exist already, so a chart
+      // that finished loading never mounted from its placeholder.
+      this.syncChartAttribute(el, { chartSpec: payload.chartSpec });
     }
   }
 

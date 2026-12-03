@@ -1,3 +1,6 @@
+/** Orthogonal to UIState: whether the page's first data load is still pending. */
+export type DataPhase = "loading" | "ready";
+
 export interface BrowserRenderSDKConfig {
   contractVersion: string;
   compatibilityProfileName: string;
@@ -18,6 +21,41 @@ export interface BrowserRenderSDKConfig {
   initialDataVersion?: number;
   /** When false, responses are applied as full state (legacy behaviour). */
   enableStatePatches?: boolean;
+  /**
+   * Host-side page navigation. The renderer only parses the target; the host
+   * owns URL, history and page lifecycle.
+   */
+  navigationAdapter?: NavigationAdapter;
+  /** Current page route, so ``self.route`` and relative links resolve. */
+  initialRoutePath?: string;
+  initialRouteQuery?: Record<string, string>;
+  /**
+   * Generate automatic skeletons for data-bound components while the first
+   * data load (the page `init` action) is pending. Defaults to false.
+   */
+  autoSkeleton?: boolean;
+  /** Hard timeout for the skeleton phase. Defaults to 15000ms. */
+  skeletonTimeoutMs?: number;
+  /**
+   * Fires once after the first MCL (or error/empty fallback) element has been
+   * mounted for the current `loadSource` cycle. Hosts must remove any opaque
+   * loading overlay when this fires; they must not wait for `init`.
+   */
+  onFirstRender?: () => void;
+}
+
+export interface NavigationTarget {
+  /** Absolute page route inside the Space, e.g. ``/sub_pages/kb``. */
+  path: string;
+  query?: Record<string, string>;
+  /** Replace the current history entry instead of pushing a new one. */
+  replace?: boolean;
+  /** Ask the host to go back instead of opening ``path``. */
+  back?: boolean;
+}
+
+export interface NavigationAdapter {
+  navigate(target: NavigationTarget): void;
 }
 
 export interface UploadedFileDescriptor {
@@ -65,6 +103,8 @@ export interface BrowserRenderHandle {
   getHostSnapshot(): RenderHostSnapshot | null;
   getViewComponent(componentId: string): RuntimeComponentHandle | null;
   getDiagnosticsList(): Array<Record<string, any>>;
+  setDataPhase(phase: DataPhase): void;
+  getDataPhase(): DataPhase;
   destroy(): void;
 }
 
@@ -215,6 +255,8 @@ export interface RuntimeActionRequest {
 export interface EventDispatchResult {
   requestId: string;
   isSuccess: boolean;
+  /** Page navigations requested by the method (``self.navigate`` etc.). */
+  navigationActions?: NavigationTarget[];
   stateUpdate?: Record<string, any>;
   stateRemovedKeys?: string[];
   dataVersion?: number;
@@ -228,6 +270,7 @@ export interface EventDispatchResult {
 export interface BrowserRuntimeSnapshot {
   uiState: UIState;
   overall_status: UIState;
+  dataPhase: DataPhase;
   snapshotId: string;
   snapshot_id: string;
   contractVersion: string;
@@ -342,6 +385,7 @@ export interface InterimStateEvent {
 
 /** Legacy wire compatibility only. Authorization actions are never executed by the SDK. */
 export type ClientAction =
+  | PageNavigationAction
   | {
       type: "START_MAIL_OAUTH";
       attemptId: string;
@@ -354,6 +398,14 @@ export type ClientAction =
       connectionAttemptId: string;
       provider: "netease_163";
     };
+
+export interface PageNavigationAction {
+  type: "navigate";
+  path?: string;
+  query?: Record<string, string>;
+  replace?: boolean;
+  back?: boolean;
+}
 
 export interface ClientActionAdapter {
   execute(

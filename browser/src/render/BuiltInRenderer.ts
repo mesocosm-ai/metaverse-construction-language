@@ -1,4 +1,5 @@
 import { renderMarkdownCached } from './markdownRenderer';
+import { isInternalHref } from '../runtime/internalLink';
 import { normalizeOptionList, sameValue, OptionModel } from './optionModel';
 
 function insertTextareaIndent(event: Event): void {
@@ -146,7 +147,12 @@ export class BuiltInRenderer {
         virtualNode.tag = "a";
         virtualNode.props = virtualNode.props || {};
         virtualNode.props.className = (virtualNode.props.className ? virtualNode.props.className + " " : "") + "mcl-builtin-link_button";
-        if (!isFallback) props.href = props.href;
+        if (!isFallback) {
+          props.href = props.href;
+          // Internal links address a Space page and are intercepted by the
+          // renderer; external links keep native browser behaviour.
+          props["data-mcl-link"] = isInternalHref(props.href) ? "internal" : "external";
+        }
         break;
 
       case "input":

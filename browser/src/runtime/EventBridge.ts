@@ -1,4 +1,10 @@
-import { ClientActionAdapter, EventDispatchResult, InterimStateEvent, ServiceBridgeAdapter } from "../types";
+import {
+  ClientActionAdapter,
+  EventDispatchResult,
+  InterimStateEvent,
+  NavigationTarget,
+  ServiceBridgeAdapter,
+} from "../types";
 import { ViewStateStore } from "./ViewStateStore";
 
 export class EventBridge {
@@ -74,7 +80,23 @@ export class EventBridge {
       }
 
       const clientActions = response.clientActionList ?? [];
-      if (clientActions.length) {
+      const navigationActions: NavigationTarget[] = [];
+      const blockingActions: any[] = [];
+      for (const action of clientActions) {
+        if (!action) continue;
+        if (action.type === "navigate") {
+          const target = action as any;
+          navigationActions.push({
+            path: typeof target.path === "string" ? target.path : "",
+            query: target.query && typeof target.query === "object" ? target.query : undefined,
+            replace: target.replace === true,
+            back: target.back === true,
+          });
+          continue;
+        }
+        blockingActions.push(action);
+      }
+      if (blockingActions.length) {
         return {
           requestId: safeRequestId,
           isSuccess: false,
@@ -92,6 +114,7 @@ export class EventBridge {
       return {
         requestId: safeRequestId,
         isSuccess: true,
+        navigationActions,
         stateUpdate: response.statePatch ?? response.returnData ?? {},
         stateRemovedKeys: response.stateRemovedKeys,
         dataVersion: response.dataVersion,

@@ -12,11 +12,18 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from threading import RLock, Thread
 from types import SimpleNamespace
-from typing import Callable, Dict, Any, List, Optional
+from typing import Callable, Dict, Any, Iterable, List, Optional, Set
 from pydantic import BaseModel, Field
 from ...domain.contract.fallback import FallbackAction, FallbackStage, FallbackCategory, FallbackImpactScope
 from ...domain.contract.error import ServiceErrorObject, ErrorCategory
 from ...domain.contract.schema import ExecutionIRMethod
+from ...domain.contract.data import (
+    DataQueryError,
+    DataRecordChange,
+    DataStoreError,
+)
+from ...domain.contract.pages import PageRouteError, normalize_route, resolve_navigation_target
+from .datastore import DataStorePort, DbFacade
 from ...domain.contract.skill import (
     AgentSessionInvocationPayload,
     McpInvocationPayload,
@@ -28,6 +35,36 @@ from ...domain.contract.skill import (
 from ...infrastructure.repository.snapshot_repo import SnapshotRepository
 
 logger = logging.getLogger(__name__)
+
+_MISSING = object()
+
+
+class _SpaceDataOutcome:
+    """What one method invocation did to ``self.data`` and ``db``."""
+
+    __slots__ = ("state", "result", "data", "changed", "removed", "record_changes", "touched_collections")
+
+    def __init__(
+        self,
+        state: Dict[str, Any],
+        result: Any,
+        data: Optional[Dict[str, Any]],
+        changed: Dict[str, Any],
+        removed: List[str],
+        record_changes: List[DataRecordChange],
+        touched_collections: List[str],
+    ) -> None:
+        self.state = state
+        self.result = result
+        self.data = data
+        self.changed = changed
+        self.removed = removed
+        self.record_changes = record_changes
+        self.touched_collections = touched_collections
+
+    @property
+    def is_dirty(self) -> bool:
+        return bool(self.changed or self.removed or self.record_changes)
 
 
 def run_awaitable(result: Any) -> Any:
@@ -71,7 +108,13 @@ class ExecuteResponse(BaseModel):
     is_success: bool
     return_data: Optional[Dict[str, Any]] = None
     method_return_data: Optional[Any] = None
+    # Full document. Only populated when the caller asks for it (bootstrap,
+    # explicit refresh); the per-invoke path uses ``space_data_patch`` instead.
     space_data: Optional[Dict[str, Any]] = None
+    space_data_patch: Dict[str, Any] = Field(default_factory=dict)
+    removed_roots: List[str] = Field(default_factory=list)
+    record_changes: List[Dict[str, Any]] = Field(default_factory=list)
+    touched_collections: List[str] = Field(default_factory=list)
     is_data_dirty: bool = False
     structured_error: Optional[ServiceErrorObject] = None
     fallback_actions: List[FallbackAction] = Field(default_factory=list)
@@ -100,23 +143,151 @@ class ServiceFallbackManager:
         )
 
 
+class SpaceDataChanges:
+    """Only the roots one method actually touched.
+
+    ``changed`` maps a root key to its new plain value; ``removed`` lists root
+    keys the method deleted.  Together they let a host persist one root instead
+    of rewriting the whole Space document.
+    """
+
+    __slots__ = ("changed", "removed")
+
+    def __init__(self, changed: Optional[Dict[str, Any]] = None, removed: Optional[List[str]] = None) -> None:
+        self.changed: Dict[str, Any] = dict(changed or {})
+        self.removed: List[str] = list(removed or [])
+
+    def __bool__(self) -> bool:
+        return bool(self.changed or self.removed)
+
+    @property
+    def dirty_roots(self) -> List[str]:
+        return sorted(set(self.changed) | set(self.removed))
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {"changed": dict(self.changed), "removed": list(self.removed)}
+
+
 class _SpaceDataProxy(dict):
-    def __init__(self, initial_data: Optional[Dict[str, Any]] = None):
-        super().__init__(copy.deepcopy(dict(initial_data or {})))
-        self._dirty = False
+    """``self.data`` with per-root change tracking and lazy root loading.
+
+    The previous implementation deep-copied the entire Space document on every
+    method call and compared the whole document afterwards, so every invoke cost
+    O(document).  This proxy copies a root only when method code actually reads
+    it, and reports changes per root, so a method that touches ``reports`` costs
+    O(reports) instead of O(document).
+
+    ``root_loader`` is an optional host callback that loads one root on demand;
+    ``root_keys`` lets the proxy answer ``keys()``/``in`` without loading
+    anything.
+    """
+
+    def __init__(
+        self,
+        initial_data: Optional[Dict[str, Any]] = None,
+        *,
+        root_loader: Optional[Callable[[str], Any]] = None,
+        root_keys: Optional[Iterable[Any]] = None,
+    ):
+        super().__init__(dict(initial_data or {}))
+        self._root_loader = root_loader
+        self._root_keys: Set[str] = {str(key) for key in (root_keys or ())}
+        self._root_keys.update(str(key) for key in dict.keys(self))
+        # Pristine copy of every root that method code read or wrote.
+        self._snapshots: Dict[str, Any] = {}
+        self._explicit_dirty: Set[str] = set()
         self._overlay_keys: Optional[set] = None
+        self._overlay_base: Optional[Set[str]] = None
+
+    # -- lazy roots ----------------------------------------------------
+    def _ensure_root_loaded(self, key: Any) -> None:
+        if dict.__contains__(self, key) or self._root_loader is None:
+            return
+        name = str(key)
+        if name not in self._root_keys:
+            return
+        value = self._root_loader(name)
+        dict.__setitem__(self, name, value)
+
+    def __getitem__(self, key: Any) -> Any:
+        self._ensure_root_loaded(key)
+        if not dict.__contains__(self, key):
+            raise KeyError(key)
+        # Copy on read: method code mutates the returned root in place, so the
+        # live root must be a private copy while the baseline keeps pointing at
+        # the caller's untouched document.
+        name = str(key)
+        if name not in self._snapshots:
+            original = dict.__getitem__(self, key)
+            self._snapshots[name] = original
+            dict.__setitem__(self, name, copy.deepcopy(original))
+        return dict.__getitem__(self, key)
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        self._ensure_root_loaded(key)
+        if not dict.__contains__(self, key):
+            return default
+        return self.__getitem__(key)
+
+    def __contains__(self, key: Any) -> bool:
+        if dict.__contains__(self, key):
+            return True
+        return str(key) in self._root_keys and self._root_loader is not None
+
+    def __iter__(self):
+        return iter(self.keys())
+
+    def keys(self):  # type: ignore[override]
+        missing = {name for name in self._root_keys if not dict.__contains__(self, name)}
+        return list(dict.keys(self)) + sorted(missing)
+
+    def __len__(self) -> int:
+        return len(self.keys())
+
+    # -- dirty tracking ------------------------------------------------
+    def _touch(self, key: Any) -> None:
+        name = str(key)
+        self._explicit_dirty.add(name)
+        if self._overlay_keys is not None:
+            self._overlay_keys.add(name)
 
     @property
     def is_dirty(self) -> bool:
-        return self._dirty
+        changes = self.changes()
+        return bool(changes)
+
+    def changes(self) -> SpaceDataChanges:
+        changed: Dict[str, Any] = {}
+        removed: List[str] = []
+        for name in sorted(set(self._snapshots) | self._explicit_dirty):
+            if not dict.__contains__(self, name):
+                if name in self._snapshots or name in self._root_keys:
+                    removed.append(name)
+                continue
+            value = dict.__getitem__(self, name)
+            before = self._snapshots.get(name, _MISSING)
+            if before is _MISSING:
+                changed[name] = _plain_state_value(value)
+                continue
+            if before != value:
+                changed[name] = _plain_state_value(value)
+        return SpaceDataChanges(changed, removed)
+
+    def loaded_items(self):
+        """Roots already in memory; never triggers a lazy load."""
+        return [(key, value) for key, value in dict.items(self)]
 
     def to_plain_dict(self) -> Dict[str, Any]:
-        return dict(self)
+        for name in list(self._root_keys):
+            self._ensure_root_loaded(name)
+        return {key: _plain_state_value(value) for key, value in dict.items(self)}
 
     def begin_overlay_tracking(self) -> None:
         """Record only edits made after an agent turn has been detached."""
-        self._dirty = False
+        self._snapshots = {}
+        self._explicit_dirty = set()
         self._overlay_keys = set()
+        self._overlay_base = {str(key) for key in dict.keys(self)}
 
     def overlay_keys(self) -> Optional[List[str]]:
         if self._overlay_keys is None:
@@ -125,63 +296,80 @@ class _SpaceDataProxy(dict):
 
     def adopt(self, next_data: Optional[Dict[str, Any]]) -> None:
         """Replace the document as a new baseline without counting it as an edit."""
-        clean_data = copy.deepcopy(dict(next_data or {}))
-        super().clear()
-        super().update(clean_data)
-        self._dirty = False
-
-    def _touch(self, key: Any) -> None:
-        self._dirty = True
-        if self._overlay_keys is not None:
-            self._overlay_keys.add(key)
+        self.replace(next_data)
 
     def replace(self, next_data: Optional[Dict[str, Any]]) -> None:
         clean_data = copy.deepcopy(dict(next_data or {}))
-        if dict(self) != clean_data:
-            self._dirty = True
-            if self._overlay_keys is not None:
-                for key in set(self.keys()) | set(clean_data.keys()):
-                    if self.get(key) != clean_data.get(key):
-                        self._overlay_keys.add(key)
+        before = dict(dict.items(self))
         super().clear()
         super().update(clean_data)
+        self._root_keys = {str(key) for key in dict.keys(self)}
+        self._snapshots = {}
+        self._explicit_dirty = set()
+        for key, value in clean_data.items():
+            if key not in before:
+                self._snapshots[key] = _MISSING
+                self._explicit_dirty.add(key)
+            elif before[key] != value:
+                self._snapshots[key] = before[key]
+                self._explicit_dirty.add(key)
+        for key in set(before) - set(clean_data):
+            self._snapshots[key] = before[key]
+            self._explicit_dirty.add(key)
+        if self._overlay_keys is not None:
+            self._overlay_keys.update(self._explicit_dirty)
+
+    # -- writes --------------------------------------------------------
+    def _snapshot_before_write(self, key: Any) -> None:
+        name = str(key)
+        if name in self._snapshots or not dict.__contains__(self, key):
+            return
+        # Keep the caller's object as the pristine baseline; the dict entry is
+        # about to be replaced by the method's value.
+        self._snapshots[name] = dict.__getitem__(self, key)
 
     def __setitem__(self, key: Any, value: Any) -> None:
-        if self.get(key) != value:
-            self._touch(key)
+        self._ensure_root_loaded(key)
+        self._snapshot_before_write(key)
+        self._touch(key)
+        self._root_keys.add(str(key))
         super().__setitem__(key, value)
 
     def __delitem__(self, key: Any) -> None:
+        self._ensure_root_loaded(key)
+        self._snapshot_before_write(key)
         self._touch(key)
         super().__delitem__(key)
 
     def clear(self) -> None:
-        if self:
-            for key in list(self.keys()):
-                self._touch(key)
+        for key in list(dict.keys(self)):
+            self._touch(key)
         super().clear()
 
     def pop(self, key: Any, default: Any = None) -> Any:
-        if key in self:
+        self._ensure_root_loaded(key)
+        if dict.__contains__(self, key):
             self._touch(key)
         return super().pop(key, default)
 
     def popitem(self) -> Any:
-        if self:
-            self._dirty = True
+        key = next(iter(dict.keys(self)), None)
+        if key is None:
+            raise KeyError("popitem(): dictionary is empty")
+        self._touch(key)
         return super().popitem()
 
     def setdefault(self, key: Any, default: Any = None) -> Any:
-        if key not in self:
-            self._touch(key)
-        return super().setdefault(key, default)
+        self._ensure_root_loaded(key)
+        if not dict.__contains__(self, key):
+            self[key] = default
+            return dict.__getitem__(self, key)
+        return self.__getitem__(key)
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         incoming = dict(*args, **kwargs)
         for key, value in incoming.items():
-            if self.get(key) != value:
-                self._touch(key)
-        super().update(incoming)
+            self[key] = value
 
 
 def _plain_state_value(value: Any) -> Any:
@@ -315,6 +503,16 @@ class _ObservedList(list):
             self._notify()
 
 
+def _parse_query_string(query_string: str) -> Dict[str, str]:
+    from urllib.parse import parse_qsl
+
+    query: Dict[str, str] = {}
+    for key, value in parse_qsl(str(query_string or ""), keep_blank_values=True):
+        if key not in query:
+            query[key] = value
+    return query
+
+
 class _EvalScopeProxy(dict):
     @classmethod
     def wrap(cls, value: Any) -> Any:
@@ -334,6 +532,11 @@ class _EvalScopeProxy(dict):
 class _SandboxState:
     _reserved = {
         "data",
+        "db",
+        "route",
+        "navigate",
+        "back",
+        "replace",
         "call",
         "execute_skill",
         "call_mcp",
@@ -341,14 +544,73 @@ class _SandboxState:
         "get_view_component",
         "_state_callback",
         "_space_keys",
+        "_client_actions",
+        "_route",
     }
 
-    def __init__(self, state: Dict[str, Any], space_data: Optional[Dict[str, Any]],
-                 state_callback: Optional[Callable[[str, Any, bool], None]] = None):
+    def __init__(
+        self,
+        state: Dict[str, Any],
+        space_data: Optional[Dict[str, Any]],
+        state_callback: Optional[Callable[[str, Any, bool], None]] = None,
+        *,
+        data_proxy: Optional["_SpaceDataProxy"] = None,
+        db: Optional[DbFacade] = None,
+        route: Optional[Dict[str, Any]] = None,
+        client_actions: Optional[List[Dict[str, Any]]] = None,
+        space_keys: Optional[Iterable[str]] = None,
+    ):
         self.__dict__["_state_callback"] = state_callback
-        self.__dict__["_space_keys"] = set((space_data or {}).keys())
+        if space_keys is not None:
+            self.__dict__["_space_keys"] = {str(key) for key in space_keys}
+        else:
+            self.__dict__["_space_keys"] = set((space_data or {}).keys())
+        self.__dict__["_client_actions"] = client_actions if client_actions is not None else []
+        self.__dict__["_route"] = dict(route or {"path": "/", "query": {}})
         self.replace_state(state)
-        self.__dict__["data"] = _SpaceDataProxy(space_data)
+        if data_proxy is not None:
+            self.__dict__["data"] = data_proxy
+        else:
+            self.__dict__["data"] = _SpaceDataProxy(space_data)
+        self.__dict__["db"] = db if db is not None else DbFacade(None)
+
+    @property
+    def route(self):
+        """Current page route: ``self.route.path`` / ``self.route.query``."""
+        raw = self.__dict__["_route"]
+        return SimpleNamespace(
+            path=str(raw.get("path") or "/"),
+            query=copy.deepcopy(dict(raw.get("query") or {})),
+        )
+
+    def navigate(self, path: Any, params: Optional[Dict[str, Any]] = None, replace: bool = False) -> Dict[str, Any]:
+        """Ask the host to open another page of this Space.
+
+        Navigation is a host concern: the SDK validates the target and emits a
+        client action, and the host applies it to its own URL/history.
+        """
+        current_route = str(self.__dict__["_route"].get("path") or "/")
+        try:
+            target = resolve_navigation_target(current_route, str(path or ""))
+        except PageRouteError as exc:
+            raise ValueError(f"{exc.code}: {exc.message}") from exc
+        route_path, _, query_string = target.partition("?")
+        action = {
+            "type": "navigate",
+            "path": normalize_route(route_path),
+            "query": dict(params or {}) if params else _parse_query_string(query_string),
+            "replace": bool(replace),
+        }
+        self.__dict__["_client_actions"].append(action)
+        return {"ok": True, **action}
+
+    def back(self) -> Dict[str, Any]:
+        action = {"type": "navigate", "back": True}
+        self.__dict__["_client_actions"].append(action)
+        return {"ok": True, **action}
+
+    def replace(self, path: Any, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.navigate(path, params, replace=True)
 
     def _emit(self, key: str, deleted: bool = False) -> None:
         callback = self.__dict__["_state_callback"]
@@ -398,6 +660,9 @@ class _SandboxState:
     def export_state(self, previous_space_keys: set[str]) -> Dict[str, Any]:
         excluded = self._reserved
         # Helpers and dynamically bound methods must not leak into runtime state.
+        # Space data roots are deliberately NOT merged here: page state stays a
+        # small projection and data changes travel through ``dataPatch``, so an
+        # invoke never has to serialize the whole document.
         state = {
             key: _plain_state_value(value)
             for key, value in self.__dict__.items()
@@ -405,7 +670,11 @@ class _SandboxState:
         }
         for key in previous_space_keys - set(self.data.keys()):
             state.pop(key, None)
-        state.update(self.data.to_plain_dict())
+        # Merge the roots the method actually read so the returned state is
+        # self-contained for what was touched — never the whole document, which
+        # only the host loads on bootstrap.
+        for key, value in self.data.loaded_items():
+            state[key] = _plain_state_value(value)
         return state
 
 
@@ -693,12 +962,24 @@ class MCSExecutionRuntime:
         execution_context: Optional[Dict[str, Any]] = None,
         state_callback: Optional[Callable[[str, Any, bool], None]] = None,
         state_seed: Optional[Dict[str, Any]] = None,
+        *,
+        full_space_data: bool = False,
+        data_store: Optional[DataStorePort] = None,
+        root_keys: Optional[Iterable[Any]] = None,
+        root_loader: Optional[Callable[[str], Any]] = None,
+        route: Optional[Dict[str, Any]] = None,
     ) -> ExecuteResponse:
         trace_id = uuid.uuid4().hex
         fallback_actions = []
         runtime_execution_context = dict(execution_context or {})
         runtime_execution_context["_client_actions"] = []
-        
+        runtime_execution_context.setdefault("_record_changes", [])
+        runtime_execution_context.setdefault("_touched_collections", set())
+        if data_store is not None:
+            runtime_execution_context["data_store"] = data_store
+        if route is not None:
+            runtime_execution_context["route"] = dict(route)
+
         if method_name == "get_state":
             with self._lock:
                 return ExecuteResponse(
@@ -720,7 +1001,7 @@ class MCSExecutionRuntime:
         current_space_data = dict(space_data or {})
 
         try:
-            updated_state, result, next_space_data, is_data_dirty = self._invoke_method(
+            outcome = self._invoke_method(
                 snapshot,
                 snapshot_id,
                 method_name,
@@ -729,17 +1010,41 @@ class MCSExecutionRuntime:
                 current_space_data,
                 runtime_execution_context,
                 state_callback,
+                full_space_data=full_space_data,
+                root_keys=root_keys,
+                root_loader=root_loader,
             )
             if state_seed is None:
                 with self._lock:
-                    self.memory_state[snapshot_id] = updated_state
+                    self.memory_state[snapshot_id] = outcome.state
             return ExecuteResponse(
                 is_success=True,
-                return_data=updated_state,
-                method_return_data=result,
-                space_data=next_space_data,
-                is_data_dirty=is_data_dirty,
+                return_data=outcome.state,
+                method_return_data=outcome.result,
+                space_data=outcome.data,
+                space_data_patch=dict(outcome.changed),
+                removed_roots=list(outcome.removed),
+                record_changes=[change.model_dump() for change in outcome.record_changes],
+                touched_collections=list(outcome.touched_collections),
+                is_data_dirty=outcome.is_dirty,
                 client_actions=list(runtime_execution_context["_client_actions"]),
+            )
+        except (DataStoreError, DataQueryError) as e:
+            error_code = getattr(e, "code", "DATA_STORE_ERROR")
+            details = getattr(e, "details", {}) or {}
+            return ExecuteResponse(
+                is_success=False,
+                structured_error=ServiceErrorObject(
+                    error_code=error_code,
+                    error_category=ErrorCategory.RUNTIME_ERROR,
+                    error_message=str(e),
+                    is_retryable=error_code == "CONFLICT",
+                    suggested_action="Reload the record and retry with its latest version",
+                    request_trace_id=trace_id,
+                ),
+                client_actions=list(runtime_execution_context["_client_actions"]),
+                record_changes=[change.model_dump() for change in runtime_execution_context["_record_changes"]],
+                touched_collections=sorted(runtime_execution_context["_touched_collections"]),
             )
         except RuntimeError as e:
             error_code = "METHOD_NOT_FOUND" if str(e) == "Method not found" else "EXEC-001"
@@ -772,7 +1077,12 @@ class MCSExecutionRuntime:
         space_data_seed: Dict[str, Any],
         execution_context: Dict[str, Any],
         state_callback: Optional[Callable[[str, Any, bool], None]] = None,
-    ):
+        *,
+        full_space_data: bool = True,
+        data_proxy: Optional["_SpaceDataProxy"] = None,
+        root_keys: Optional[Iterable[Any]] = None,
+        root_loader: Optional[Callable[[str], Any]] = None,
+    ) -> _SpaceDataOutcome:
         method_name, args = self._resolve_method_invocation(snapshot, method_name, args, state_seed)
         method_ir = self._find_method_ir(snapshot, method_name)
         if not method_ir or not method_ir.flow_steps:
@@ -784,8 +1094,30 @@ class MCSExecutionRuntime:
         code = self._rewrite_local_self_method_awaits(code, method_names)
         wrapped_code = self._wrap_method_code(code)
         compiled_method = self._get_compiled_method(wrapped_code)
-        previous_space_keys = set(space_data_seed.keys())
-        self_obj = _SandboxState(state_seed, space_data_seed, state_callback)
+        overlaid_proxy = data_proxy is not None
+        proxy = data_proxy or _SpaceDataProxy(
+            space_data_seed,
+            root_keys=root_keys,
+            root_loader=root_loader,
+        )
+        previous_space_keys = set(proxy.keys())
+        record_changes: List[DataRecordChange] = execution_context.setdefault("_record_changes", [])
+        touched_collections = execution_context.setdefault("_touched_collections", set())
+        db_facade = DbFacade(
+            execution_context.get("data_store"),
+            change_sink=record_changes,
+            touched_collections=touched_collections,
+        )
+        self_obj = _SandboxState(
+            state_seed,
+            None,
+            state_callback,
+            data_proxy=proxy,
+            db=db_facade,
+            route=execution_context.get("route"),
+            client_actions=execution_context.get("_client_actions"),
+            space_keys=proxy.keys(),
+        )
         request_ctx, request_ctx_payload = self._build_request_context(
             snapshot_id,
             method_name,
@@ -793,18 +1125,19 @@ class MCSExecutionRuntime:
         )
 
         def call_mcs(service_method_name: str, **service_args):
-            next_state, result, nested_space_data, _ = self._invoke_method(
+            nested = self._invoke_method(
                 snapshot,
                 snapshot_id,
                 service_method_name,
                 service_args,
                 self_obj.export_state(set(self_obj.data.keys())),
-                self_obj.data.to_plain_dict(),
+                dict(self_obj.data.to_plain_dict()),
                 execution_context,
                 state_callback,
+                full_space_data=True,
             )
-            sync_nested_state(next_state, nested_space_data)
-            return result
+            sync_nested_state(nested.state, nested.data or {})
+            return nested.result
 
         def execute_skill(**payload: Any):
             trace_id = uuid.uuid4().hex
@@ -897,18 +1230,19 @@ class MCSExecutionRuntime:
                     )
                 resolved_kwargs[arg_name] = arg_value
             nested_state_seed = self_obj.export_state(set(self_obj.data.keys()))
-            next_state, nested_result, next_space_data, _ = self._invoke_method(
+            nested = self._invoke_method(
                 snapshot,
                 snapshot_id,
                 target_method_name,
                 resolved_kwargs,
                 nested_state_seed,
-                self_obj.data.to_plain_dict(),
+                dict(self_obj.data.to_plain_dict()),
                 execution_context,
                 state_callback,
+                full_space_data=True,
             )
-            sync_nested_state(next_state, next_space_data)
-            return nested_result
+            sync_nested_state(nested.state, nested.data or {})
+            return nested.result
 
         view_registry = self._get_view_registry(snapshot, self_obj, execution_context)
 
@@ -1003,6 +1337,7 @@ class MCSExecutionRuntime:
             "ValueError": ValueError,
             "ctx": request_ctx,
             "self": self_obj,
+            "db": self_obj.db,
         }
         declared_input_bindings = {
             input_name: None
@@ -1012,17 +1347,28 @@ class MCSExecutionRuntime:
         exec_globals.update(args or {})
         exec(compiled_method, exec_globals, exec_globals)
         result = self._resolve_method_result(exec_globals["__mcl_method__"]())
-        updated_space_data = self_obj.data.to_plain_dict()
         updated_state = self_obj.export_state(previous_space_keys)
+        changes = self_obj.data.changes()
         overlay_keys = self_obj.data.overlay_keys()
-        if overlay_keys is not None:
-            is_space_data_dirty = bool(overlay_keys)
-        else:
-            is_space_data_dirty = self_obj.data.is_dirty or updated_space_data != dict(space_data_seed or {})
+        if overlay_keys is not None and overlay_keys:
+            # Only edits made after the agent turn detached are persisted.
+            allowed = set(overlay_keys)
+            changes = SpaceDataChanges(
+                {key: value for key, value in changes.changed.items() if key in allowed},
+                [key for key in changes.removed if key in allowed],
+            )
         agent_box = execution_context.get("agent_session_box")
         if isinstance(agent_box, dict) and overlay_keys is not None:
             agent_box["overlay_keys"] = overlay_keys
-        return updated_state, result, updated_space_data, is_space_data_dirty
+        return _SpaceDataOutcome(
+            state=updated_state,
+            result=result,
+            data=self_obj.data.to_plain_dict() if full_space_data else None,
+            changed=changes.changed,
+            removed=changes.removed,
+            record_changes=list(record_changes),
+            touched_collections=sorted(touched_collections),
+        )
 
     def _resolve_method_invocation(
         self,

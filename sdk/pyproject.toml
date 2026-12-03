@@ -5,13 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mcl-sdk"
 version = "0.2.0"
-description = "Metaverse Construction Language (MCL/MCS) SDK, browser renderer, and an agent host plugin"
+description = "Metaverse Construction Language (MCL/MCS) core Python SDK and reference host"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "pydantic>=2.0",
 ]
+
+[project.scripts]
+mcl-space-host = "mcl_sdk.server.__main__:main"
 
 [project.optional-dependencies]
 dev = [

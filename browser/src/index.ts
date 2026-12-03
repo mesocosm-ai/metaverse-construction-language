@@ -3,6 +3,8 @@ import {
   BrowserRuntimeSnapshot,
   BrowserRenderSDKConfig, 
   BrowserRenderHandle, 
+  DataPhase,
+  NavigationTarget,
   PollManifest,
   RenderPatch,
   RuntimeComponentHandle,
@@ -26,6 +28,7 @@ import { StyleRuntime } from "./render/StyleRuntime";
 import { IframeRenderHost } from "./render/IframeRenderHost";
 import { FallbackRenderManager } from "./render/FallbackRenderManager";
 import { BrowserContractLoader } from "./facade/BrowserContractLoader";
+import { resolveInternalHref } from "./runtime/internalLink";
 import { MCLCompileFacade } from "./facade/MCLCompileFacade";
 
 export * from "./types";
@@ -47,6 +50,9 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
   private visibilityListener?: () => void;
   private currentPageNamespace = "";
   private currentStyleText = "";
+  private routePath = "/";
+  private routeQuery: Record<string, string> = {};
+  private linkClickListener: ((event: Event) => void) | null = null;
 
   private currentIrTree: any = null;
   private currentVirtualTree: any = null;
@@ -85,9 +91,17 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
   private renderPending = false;
   private renderFrameHandle: number | null = null;
   private renderStartedInFrame = false;
+  // Data phase is orthogonal to UIState: "loading" means the page's first data
+  // load (`init`) is still pending, so unresolved bindings render placeholders.
+  private dataPhase: DataPhase = "ready";
+  private skeletonTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  private firstRenderNotified = false;
+  private dataPhaseAttributesApplied = false;
 
   constructor(config: BrowserRenderSDKConfig) {
     this.config = config;
+    this.routePath = config.initialRoutePath || "/";
+    this.routeQuery = { ...(config.initialRouteQuery ?? {}) };
     this.viewIdentityKeys = [...(config.viewIdentityKeys ?? ["view_mode"])];
     this.lastAppliedDataVersion = typeof config.initialDataVersion === "number"
       ? config.initialDataVersion
@@ -178,6 +192,11 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.actionSequence += 1;
     this.surfaceEpoch += 1;
     this.viewEpoch += 1;
+    this.clearSkeletonTimeout();
+    this.dataPhase = "ready";
+    this.renderKernel.setSkeletonMode(false);
+    this.firstRenderNotified = false;
+    this.applyDataPhaseAttributes();
     this.serverDataKeys = new Set(input.serverDataKeys ?? []);
     if (typeof input.initialDataVersion === "number") {
       this.lastAppliedDataVersion = input.initialDataVersion;
@@ -205,6 +224,9 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.currentIrTree = irTree;
     this.bindingGraph = this.renderKernel.getBindingGraph(this.currentIrTree);
     this.fallbackManager.transitionTo("Ideal");
+    if (this.config.autoSkeleton) {
+      this.beginDataPhase();
+    }
     this.captureSuccessfulSnapshot();
     this.registerPolls(input.pollManifests ?? []);
     
@@ -214,7 +236,9 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
         this.currentPageNamespace,
         this.currentStyleText,
       );
+      this.applyDataPhaseAttributes();
       this.renderNow();
+      this.notifyFirstRender();
     }
 
     return { _status: "Ideal", diagnostics };
@@ -223,6 +247,8 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
   public async mountToContainer(container: HTMLElement): Promise<void> {
     this.destroyRenderHost();
     this.container = this.resolveMountContainer(container);
+    this.attachLinkInterceptor(this.container);
+    this.applyDataPhaseAttributes();
     this.styleRuntime.applyCompiledStyles(
       this.container,
       this.currentPageNamespace,
@@ -239,6 +265,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     if (state === "Error") {
       const errorUI = this.fallbackManager.renderErrorState({ message: "Failed to render." });
       this.renderKernel.mount(this.container, errorUI);
+      this.notifyFirstRender();
       return;
     }
 
@@ -246,6 +273,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       this.fallbackManager.transitionTo("Empty");
       const emptyUI = this.fallbackManager.renderEmptyState();
       this.renderKernel.mount(this.container, emptyUI);
+      this.notifyFirstRender();
       return;
     }
 
@@ -254,6 +282,105 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.latestRenderPatchList = result.renderPatchList;
     this.refreshDerivedRuntimeView((result as any).virtualTree);
     this.captureSuccessfulSnapshot();
+    this.notifyFirstRender();
+  }
+
+  /** Start or end the first-load data phase that drives automatic skeletons. */
+  public setDataPhase(phase: DataPhase): void {
+    const next: DataPhase = phase === "loading" ? "loading" : "ready";
+    if (this.dataPhase === next) {
+      this.renderKernel.setSkeletonMode(next === "loading");
+      this.applyDataPhaseAttributes();
+      return;
+    }
+    this.dataPhase = next;
+    this.renderKernel.setSkeletonMode(next === "loading");
+    if (next === "ready") {
+      this.clearSkeletonTimeout();
+    }
+    this.applyDataPhaseAttributes();
+    this.requestRender();
+    this.flushRenderNow();
+  }
+
+  public getDataPhase(): DataPhase {
+    return this.dataPhase;
+  }
+
+  private beginDataPhase(): void {
+    this.clearSkeletonTimeout();
+    this.dataPhase = "loading";
+    this.renderKernel.setSkeletonMode(true);
+    this.applyDataPhaseAttributes();
+    const configured = this.config.skeletonTimeoutMs;
+    const timeoutMs = typeof configured === "number" ? configured : 15000;
+    if (timeoutMs > 0) {
+      this.skeletonTimeoutHandle = setTimeout(() => {
+        this.skeletonTimeoutHandle = null;
+        this.setDataPhase("ready");
+      }, timeoutMs);
+    }
+  }
+
+  private finishDataPhase(render: boolean): void {
+    this.clearSkeletonTimeout();
+    this.dataPhase = "ready";
+    this.renderKernel.setSkeletonMode(false);
+    this.applyDataPhaseAttributes();
+    // Request unconditionally: a superseded/stale init may have ended the
+    // phase before its normal render, and the placeholders still need removal.
+    // Unchanged signatures short-circuit inside RenderKernel.
+    if (render) {
+      this.requestRender();
+    }
+  }
+
+  private clearSkeletonTimeout(): void {
+    if (this.skeletonTimeoutHandle !== null) {
+      clearTimeout(this.skeletonTimeoutHandle);
+      this.skeletonTimeoutHandle = null;
+    }
+  }
+
+  private applyDataPhaseAttributes(): void {
+    const container = this.container;
+    if (!container) {
+      return;
+    }
+    if (this.dataPhase === "loading") {
+      container.setAttribute("data-mcl-data-phase", "loading");
+      container.setAttribute("aria-busy", "true");
+      if (!container.hasAttribute("inert")) {
+        container.setAttribute("inert", "");
+        this.dataPhaseAttributesApplied = true;
+      }
+      return;
+    }
+    if (this.dataPhaseAttributesApplied) {
+      container.removeAttribute("inert");
+      this.dataPhaseAttributesApplied = false;
+    }
+    container.removeAttribute("data-mcl-data-phase");
+    container.removeAttribute("aria-busy");
+  }
+
+  /**
+   * Host contract: the opaque loading overlay must disappear as soon as any
+   * element has been mounted. Never wait for `init` or a status transition.
+   */
+  private notifyFirstRender(): void {
+    if (this.firstRenderNotified) {
+      return;
+    }
+    if (!this.container || this.container.childNodes.length === 0) {
+      return;
+    }
+    this.firstRenderNotified = true;
+    try {
+      this.config.onFirstRender?.();
+    } catch {
+      // A host callback must never break rendering.
+    }
   }
 
   public updateState(nextState: Record<string, any>): void {
@@ -439,6 +566,57 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.maybeBumpViewEpoch(actions);
   }
 
+  /** Update the route the renderer reports through ``self.route``. */
+  public setRoute(path: string, query?: Record<string, string>): void {
+    this.routePath = path || "/";
+    this.routeQuery = { ...(query ?? {}) };
+  }
+
+  public getRoute(): { path: string; query: Record<string, string> } {
+    return { path: this.routePath, query: { ...this.routeQuery } };
+  }
+
+  /**
+   * Ask the host to navigate. Used by internal ``link_button`` hrefs and by
+   * host-side client actions, so both paths share one adapter.
+   */
+  public navigate(path: string, params?: Record<string, string>, replace = false): void {
+    const adapter = this.config.navigationAdapter;
+    if (!adapter) {
+      return;
+    }
+    adapter.navigate({ path, query: params ? { ...params } : { ...this.routeQuery }, replace });
+  }
+
+  private dispatchNavigation(actions: NavigationTarget[]): void {
+    const adapter = this.config.navigationAdapter;
+    if (!adapter) {
+      return;
+    }
+    for (const action of actions) {
+      if (action.back) {
+        adapter.navigate({ path: this.routePath, back: true });
+        continue;
+      }
+      if (!action.path) {
+        continue;
+      }
+      adapter.navigate({
+        path: action.path,
+        query: action.query ? { ...action.query } : {},
+        replace: action.replace === true,
+      });
+    }
+  }
+
+  public goBack(): void {
+    const adapter = this.config.navigationAdapter;
+    if (!adapter) {
+      return;
+    }
+    adapter.navigate({ path: this.routePath, back: true });
+  }
+
   public setRuntimeSnapshotId(runtimeSnapshotId: string): void {
     // A server recompile may change the snapshot id without changing the MCL
     // source (for example, when the workspace etag changes). Keep the mounted
@@ -465,6 +643,9 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
 
   public async triggerAction(action: RuntimeActionRequest): Promise<Record<string, any>> {
     const requestId = this.nextRequestId();
+    // The page-level `init` action is the first-load boundary: when it settles,
+    // unresolved bindings must stop rendering placeholders.
+    const settlesDataPhase = action.componentId === "__page_init__";
     const shouldLock = this.shouldLockComponentAction(action.componentId);
     if (shouldLock && this.componentLockMap.has(action.componentId)) {
       return {
@@ -535,6 +716,13 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
         onInterimState
       );
       if (result.isSuccess) {
+        if (settlesDataPhase) {
+          // End the phase before the state render so the final paint is live.
+          this.finishDataPhase(false);
+        }
+        if (result.navigationActions?.length) {
+          this.dispatchNavigation(result.navigationActions);
+        }
         // Older responses must not overwrite the newest page state.  Data is
         // allowed to merge when its revision is not older, but UI state never
         // is.  They still settle normally so component mutexes can be released.
@@ -676,6 +864,10 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       if (shouldLock) {
         this.finishComponentExecution(action.componentId, requestId);
       }
+      if (settlesDataPhase) {
+        // Covers METHOD_NOT_FOUND, failures and thrown errors.
+        this.finishDataPhase(true);
+      }
       // The caller may inspect the DOM as soon as this promise settles.
       this.flushRenderNow();
     }
@@ -748,6 +940,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     return {
       uiState: this.fallbackManager.getCurrentState(),
       overall_status: this.fallbackManager.getCurrentState(),
+      dataPhase: this.dataPhase,
       snapshotId: pageStore.snapshotId,
       snapshot_id: pageStore.snapshotId,
       contractVersion: this.config.contractVersion,
@@ -783,7 +976,10 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       // waits for the view to settle, and it used to deep-clone the page state
       // and JSON.stringify the whole view tree each time.
       latest = this.currentViewExport;
-      const busy = this.componentLockMap.size > 0 || this.pollManager.hasInFlightRequest();
+      const busy =
+        this.componentLockMap.size > 0 ||
+        this.pollManager.hasInFlightRequest() ||
+        this.dataPhase === "loading";
       const hostReady = !this.iframeRenderHost || this.getHostSnapshot()?.state === "ready";
       const signature = latest
         ? `${this.viewStateStore.getMutationVersion()}:${this.renderRevision}`
@@ -841,6 +1037,10 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.surfaceEpoch += 1;
     this.viewEpoch += 1;
     this.surfaceActive = false;
+    this.clearSkeletonTimeout();
+    this.dataPhase = "ready";
+    this.renderKernel.setSkeletonMode(false);
+    this.applyDataPhaseAttributes();
     this.cancelFrameBoundary();
     this.renderPending = false;
     this.renderStartedInFrame = false;
@@ -848,6 +1048,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     if (typeof document !== "undefined" && this.visibilityListener) {
       document.removeEventListener("visibilitychange", this.visibilityListener);
     }
+    this.detachLinkInterceptor();
     this.renderKernel.unmount();
     this.styleRuntime.cleanup(this.container);
     this.destroyRenderHost();
@@ -1101,6 +1302,10 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
         child_nodes: [],
       };
     }
+    // Placeholders are runtime-only; Agent-facing view exports never contain them.
+    if (node.props && node.props["data-mcl-skeleton"]) {
+      return null;
+    }
     const props = this.sanitizeProps(node.props ?? {});
     const componentId = typeof props.id === "string" ? props.id : undefined;
     const componentName = String(node.componentName || node.tag || "div");
@@ -1189,6 +1394,43 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
 
   private nextRequestId(): string {
     return `req-${Math.random().toString(16).slice(2, 10)}`;
+  }
+
+  private attachLinkInterceptor(container: HTMLElement): void {
+    this.detachLinkInterceptor();
+    if (!container || typeof container.addEventListener !== "function") {
+      return;
+    }
+    const listener = (event: Event): void => {
+      if (!this.config.navigationAdapter) {
+        return;
+      }
+      const target = event.target as Element | null;
+      const anchor = target && typeof (target as any).closest === "function"
+        ? (target as Element).closest("a")
+        : null;
+      if (!anchor) {
+        return;
+      }
+      const resolved = resolveInternalHref(anchor.getAttribute("href"));
+      if (!resolved) {
+        return;
+      }
+      // Internal pages must never navigate the iframe/document away; the host
+      // owns the URL and the page lifecycle.
+      event.preventDefault();
+      event.stopPropagation();
+      this.config.navigationAdapter.navigate({ path: resolved.path, query: resolved.query, replace: false });
+    };
+    container.addEventListener("click", listener);
+    this.linkClickListener = listener;
+  }
+
+  private detachLinkInterceptor(): void {
+    if (this.container && this.linkClickListener) {
+      this.container.removeEventListener("click", this.linkClickListener);
+    }
+    this.linkClickListener = null;
   }
 
   private resolveMountContainer(container: HTMLElement): HTMLElement {

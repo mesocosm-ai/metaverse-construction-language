@@ -53,7 +53,15 @@ interface NormalizedNode {
 interface RenderContext {
   templatePath: string;
   scopes: Record<string, any>;
+  /** "skeleton" means unresolved data bindings render as placeholders. */
+  mode?: "live" | "skeleton";
+  /** Nesting level of data loops rendered in skeleton mode. */
+  skeletonDepth?: number;
+  /** Loop item names whose values are intentionally undefined in skeleton rows. */
+  skeletonItems?: Set<string>;
 }
+
+type SkeletonKind = "text" | "block" | "chart" | "media" | "markdown";
 
 interface RenderCycleResult {
   virtualTree: VirtualTree;
@@ -101,6 +109,8 @@ export class RenderKernel {
   // binding evaluation (previously: one spread of the whole page state per
   // evaluated expression).
   private evaluationBase: { version: number; context: Record<string, any> } | null = null;
+  // When true, unresolved data bindings are replaced with skeleton placeholders.
+  private skeletonMode = false;
 
   constructor(
     adapter: RendererAdapter,
@@ -133,6 +143,15 @@ export class RenderKernel {
 
   public setRuntimeSnapshotId(runtimeSnapshotId: string): void {
     this.runtimeSnapshotId = runtimeSnapshotId;
+  }
+
+  /** Toggle automatic skeleton placeholders for unresolved data bindings. */
+  public setSkeletonMode(enabled: boolean): void {
+    this.skeletonMode = Boolean(enabled);
+  }
+
+  public isSkeletonMode(): boolean {
+    return this.skeletonMode;
   }
 
   public update(irTree: any): RenderCycleResult {
@@ -207,7 +226,7 @@ export class RenderKernel {
     // 渲染输出是 (IR 内容, 状态内容) 的纯函数；IR 用对象引用稳定 id（新引用=新内容=新签名），
     // 状态用 mutationVersion（覆盖 pageState / componentStateMap / loopScopeMap / remoteDataSnapshot）
     const irId = this.getIrStableId(irTree);
-    return `${irId}:${this.viewStateStore.getMutationVersion()}`;
+    return `${irId}:${this.viewStateStore.getMutationVersion()}:${this.skeletonMode ? "skeleton" : "live"}`;
   }
 
   private getIrStableId(irTree: any): number {
@@ -231,7 +250,13 @@ export class RenderKernel {
       const virtualTree = normalized
         ? mclPerf.measure("render.buildVirtualTree", () => this.buildVirtualTree(
             normalized,
-            { templatePath: normalized.id, scopes: {} },
+            {
+              templatePath: normalized.id,
+              scopes: {},
+              mode: this.skeletonMode ? "skeleton" : "live",
+              skeletonDepth: 0,
+              skeletonItems: new Set<string>(),
+            },
           ))
         : null;
       const renderPatchList = mclPerf.measure(
@@ -307,16 +332,39 @@ export class RenderKernel {
   }
 
   private buildVirtualTree(node: NormalizedNode, context: RenderContext): VirtualTree {
+    const effectiveContext = this.effectiveRenderContext(node, context);
     if (node.type === "Text") {
+      if (this.isSkeletonContext(effectiveContext) && this.isPendingTextBinding(node.textContent, effectiveContext)) {
+        return this.buildInlineSkeleton(`${effectiveContext.templatePath}:${node.id}:skeleton`);
+      }
       return this.resolveText(node.textContent, context.scopes, context.templatePath);
     }
     if (node.type === "Condition") {
-      return this.buildConditionTree(node, context);
+      return this.buildConditionTree(node, effectiveContext);
     }
     if (node.type === "Loop") {
-      return this.buildLoopTree(node, context);
+      return this.buildLoopTree(node, effectiveContext);
     }
-    return this.buildElementTree(node, context);
+    return this.buildElementTree(node, effectiveContext);
+  }
+
+  private isSkeletonContext(context: RenderContext): boolean {
+    return context.mode === "skeleton";
+  }
+
+  /**
+   * `skeleton: "off"` disables automatic placeholders for a whole subtree.
+   * A live ancestor always wins; the flag can never re-enable skeletons.
+   */
+  private effectiveRenderContext(node: NormalizedNode, context: RenderContext): RenderContext {
+    if (context.mode !== "skeleton") {
+      return context;
+    }
+    const flag = node.attributes?.skeleton;
+    if (flag === false || flag === "off") {
+      return { ...context, mode: "live" };
+    }
+    return context;
   }
 
   private buildConditionTree(node: NormalizedNode, context: RenderContext): VirtualTree {
@@ -346,6 +394,44 @@ export class RenderKernel {
       templatePath: context.templatePath,
     });
     // #endregion
+    const skeletonRowCount =
+      this.isSkeletonContext(context) && this.isPendingLoopList(node, result, context)
+        ? this.resolveSkeletonRowCount(node, context)
+        : 0;
+    if (skeletonRowCount > 0) {
+      const rows: VirtualTree[] = [];
+      for (let index = 0; index < skeletonRowCount; index += 1) {
+        const instanceKey = `${node.id}:skeleton:${index}`;
+        const row = this.wrapChildren(
+          node,
+          {
+            ...context,
+            templatePath: instanceKey,
+            mode: "skeleton",
+            skeletonDepth: (context.skeletonDepth ?? 0) + 1,
+            skeletonItems: new Set([
+              ...(context.skeletonItems ?? []),
+              node.itemName ?? "item",
+            ]),
+            scopes: {
+              ...context.scopes,
+              [node.itemName ?? "item"]: undefined,
+              index,
+            },
+          },
+          instanceKey,
+        );
+        rows.push(this.markSkeletonRow(row));
+      }
+      return {
+        tag: "div",
+        key: `${node.id}:loop`,
+        instanceKey: `${node.id}:loop`,
+        props: { "data-mcl-instance-key": `${node.id}:loop` },
+        styles: { display: "contents" },
+        children: rows,
+      };
+    }
     const children = list.map((item, index) => {
       // The template path is part of every descendant instance key. Using the
       // array index here made the key of an unchanged row change whenever an
@@ -355,6 +441,7 @@ export class RenderKernel {
       return this.wrapChildren(
         node,
         {
+          ...context,
           templatePath: instanceKey,
           scopes: {
             ...context.scopes,
@@ -375,8 +462,104 @@ export class RenderKernel {
     };
   }
 
+  private isPendingLoopList(
+    node: NormalizedNode,
+    result: any,
+    context: RenderContext,
+  ): boolean {
+    if (Array.isArray(result) && result.length > 0) {
+      return false;
+    }
+    if (Array.isArray(result)) {
+      return this.isDataBearingExpression(node.listExpression, context);
+    }
+    // Non-array values are not a usable list (missing root / wrong type).
+    return this.isDataBearingExpression(node.listExpression, context);
+  }
+
+  private resolveSkeletonRowCount(node: NormalizedNode, context: RenderContext): number {
+    const raw = node.attributes?.skeleton_rows;
+    const parsed = typeof raw === "number" ? raw : Number.parseInt(String(raw ?? ""), 10);
+    const requested = Number.isFinite(parsed) ? parsed : 5;
+    const capped = Math.max(0, Math.min(20, Math.trunc(requested)));
+    const depth = context.skeletonDepth ?? 0;
+    if (depth <= 0) {
+      return capped;
+    }
+    return Math.min(capped, depth === 1 ? 2 : 1);
+  }
+
+  private markSkeletonRow(row: VirtualElement): VirtualElement {
+    const classNames = [row.props?.class, row.props?.className, "mcl-skeleton-row"]
+      .flatMap((value) => String(value ?? "").split(/\s+/))
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const props: Record<string, any> = {
+      ...row.props,
+      class: Array.from(new Set(classNames)).join(" "),
+      "data-mcl-skeleton": "row",
+      "aria-hidden": "true",
+      inert: "",
+    };
+    delete props.className;
+    return {
+      ...row,
+      props,
+      styles: { ...row.styles, pointerEvents: "none" },
+    };
+  }
+
+  private isDataBearingExpression(
+    expression: string | undefined,
+    context: RenderContext,
+  ): boolean {
+    const normalized = this.normalizeBindingExpression(expression);
+    if (!normalized) {
+      return false;
+    }
+    const root = normalized.split(".")[0];
+    const info = this.lookupBindingRoot(root, context);
+    if (info.isScopeOwn) {
+      return true;
+    }
+    if (!info.exists) {
+      return true;
+    }
+    return this.isContainerValue(info.value);
+  }
+
   private buildElementTree(node: NormalizedNode, context: RenderContext): VirtualElement {
     const instanceKey = this.resolveComponentInstanceKey(node, context);
+    const renderRole = node.renderRole ?? node.componentName;
+    const explicitKind = this.resolveExplicitSkeletonKind(node);
+
+    if (this.isSkeletonContext(context)) {
+      if (
+        explicitKind === "chart" ||
+        (renderRole === "chart" && this.isPendingBindingValue(node.attributes?.data, context, "chartData"))
+      ) {
+        return this.buildSkeletonElement("chart", node, context, instanceKey);
+      }
+      if (
+        explicitKind === "media" ||
+        ((renderRole === "img" || renderRole === "video") && this.isPendingMediaSource(node, context))
+      ) {
+        return this.buildSkeletonElement("media", node, context, instanceKey);
+      }
+      if (
+        explicitKind === "markdown" ||
+        (renderRole === "markdown" && this.isPendingMarkdown(node, context))
+      ) {
+        return this.buildSkeletonElement("markdown", node, context, instanceKey);
+      }
+      if (explicitKind === "block") {
+        return this.buildSkeletonElement("block", node, context, instanceKey);
+      }
+      if (renderRole === "svg" && this.isPendingSvg(node, context)) {
+        return this.buildSkeletonElement("block", node, context, instanceKey);
+      }
+    }
+
     const props = this.resolveProps(node, context, instanceKey);
     const tagName = node.componentName ?? "div";
     const tag = this.customComponents[tagName] ? tagName : tagName;
@@ -394,6 +577,7 @@ export class RenderKernel {
       children: node.children
         .map((child, index) =>
           this.buildVirtualTree(child, {
+            ...context,
             templatePath: `${context.templatePath}.${node.id}.${index}`,
             scopes: context.scopes,
           })
@@ -414,6 +598,13 @@ export class RenderKernel {
       svgContent: node.svgContent,
     };
     virtualNode = BuiltInRenderer.resolve(runtimeNode, virtualNode) as VirtualElement;
+    if (this.isSkeletonContext(context)) {
+      const pendingText =
+        explicitKind === "text" || this.isPendingTextBinding(node.textContent, context);
+      if (pendingText) {
+        virtualNode.children = this.withInlineSkeleton(virtualNode.children, instanceKey);
+      }
+    }
     // #region debug-point C:monitor-list-shape
     if (node.componentName === "monitor_list") {
       reportMonitorLayoutDebug("C", "RenderKernel.ts:buildElementTree", {
@@ -432,6 +623,248 @@ export class RenderKernel {
     return virtualNode;
   }
 
+  private resolveExplicitSkeletonKind(
+    node: NormalizedNode,
+  ): SkeletonKind | "off" | null {
+    const raw = node.attributes?.skeleton;
+    if (raw === false || raw === "off") {
+      return "off";
+    }
+    if (
+      raw === "text" ||
+      raw === "block" ||
+      raw === "chart" ||
+      raw === "media" ||
+      raw === "markdown"
+    ) {
+      return raw;
+    }
+    return null;
+  }
+
+  private isPendingMediaSource(node: NormalizedNode, context: RenderContext): boolean {
+    const raw = node.attributes?.url ?? node.attributes?.src;
+    return this.isPendingBindingValue(raw, context, "media");
+  }
+
+  private isPendingMarkdown(node: NormalizedNode, context: RenderContext): boolean {
+    const raw = node.textContent ?? node.attributes?.text;
+    return typeof raw === "string" && this.isPendingTextBinding(raw, context);
+  }
+
+  private isPendingSvg(node: NormalizedNode, context: RenderContext): boolean {
+    const raw =
+      node.svgContent ??
+      node.attributes?.svgContent ??
+      node.attributes?.svg_content;
+    return this.isPendingBindingValue(raw, context, "media");
+  }
+
+  private buildSkeletonElement(
+    kind: SkeletonKind,
+    node: NormalizedNode,
+    context: RenderContext,
+    instanceKey: string,
+  ): VirtualElement {
+    const props = this.resolveProps(node, context, instanceKey);
+    for (const key of ["data", "url", "src", "href", "text", "value", "svgContent", "svg_content"]) {
+      delete props[key];
+    }
+    const className = this.mergeClassName(props.class, props.className, "mcl-skeleton");
+    delete props.className;
+    return {
+      tag: "div",
+      key: instanceKey,
+      instanceKey,
+      componentName: node.componentName,
+      renderRole: node.renderRole,
+      props: {
+        ...props,
+        class: className,
+        "data-mcl-skeleton": kind,
+        "data-mcl-instance-key": instanceKey,
+        "aria-hidden": "true",
+        inert: "",
+      },
+      styles: { ...node.styles, pointerEvents: "none" },
+      children: [],
+    };
+  }
+
+  private buildInlineSkeleton(instanceKey: string): VirtualElement {
+    return {
+      tag: "span",
+      key: instanceKey,
+      instanceKey,
+      props: {
+        class: "mcl-skeleton",
+        "data-mcl-skeleton": "text",
+        "aria-hidden": "true",
+      },
+      styles: {},
+      children: [],
+    };
+  }
+
+  private withInlineSkeleton(children: VirtualTree[], instanceKey: string): VirtualTree[] {
+    const preserved = (Array.isArray(children) ? children : []).filter(
+      (child) => typeof child !== "string" && typeof child !== "number",
+    );
+    return [this.buildInlineSkeleton(`${instanceKey}:text:skeleton`), ...preserved];
+  }
+
+  private mergeClassName(...values: any[]): string {
+    const parts = values
+      .flatMap((value) => String(value ?? "").split(/\s+/))
+      .map((value) => value.trim())
+      .filter(Boolean);
+    parts.push("mcl-skeleton");
+    return Array.from(new Set(parts)).join(" ");
+  }
+
+  private isPendingBindingValue(
+    rawValue: any,
+    context: RenderContext,
+    kind: "text" | "list" | "chartData" | "media" | "markdown",
+  ): boolean {
+    if (rawValue === undefined || rawValue === null) {
+      return false;
+    }
+    if (typeof rawValue === "string") {
+      if (!this.normalizeBindingExpression(rawValue)) {
+        return false;
+      }
+      return this.isPendingExpression(rawValue, context, kind);
+    }
+    if (!this.hasBindingInValue(rawValue)) {
+      return false;
+    }
+    const resolved = this.resolveBindingValue(rawValue, context.scopes, context.templatePath);
+    if (this.isEmptyDataShape(resolved)) {
+      return true;
+    }
+    if (Array.isArray(rawValue)) {
+      return rawValue.some((item) => this.isPendingBindingValue(item, context, kind));
+    }
+    if (rawValue && typeof rawValue === "object") {
+      return Object.values(rawValue).some((item) =>
+        this.isPendingBindingValue(item, context, kind),
+      );
+    }
+    return false;
+  }
+
+  private hasBindingInValue(value: any): boolean {
+    if (typeof value === "string") {
+      return this.normalizeBindingExpression(value) !== null;
+    }
+    if (Array.isArray(value)) {
+      return value.some((item) => this.hasBindingInValue(item));
+    }
+    if (value && typeof value === "object") {
+      return Object.values(value).some((item) => this.hasBindingInValue(item));
+    }
+    return false;
+  }
+
+  private isPendingExpression(
+    expression: string,
+    context: RenderContext,
+    kind: "text" | "list" | "chartData" | "media" | "markdown",
+  ): boolean {
+    const normalized = this.normalizeBindingExpression(expression);
+    if (!normalized) {
+      return false;
+    }
+    const root = normalized.split(".")[0];
+    const info = this.lookupBindingRoot(root, context);
+    const resolved = this.evaluateExpression(expression, context.scopes, context.templatePath);
+    if (!this.isEmptyDataShape(resolved)) {
+      return false;
+    }
+    if (kind === "media") {
+      // A media source (image/video URL or SVG body) is always data; an empty
+      // resolved value means the resource has not arrived yet.
+      return true;
+    }
+    if (kind === "list" || kind === "chartData") {
+      return info.isScopeOwn || !info.exists || this.isContainerValue(info.value);
+    }
+    return info.isScopeOwn || (info.exists && this.isContainerValue(info.value));
+  }
+
+  private lookupBindingRoot(
+    root: string,
+    context: RenderContext,
+  ): { exists: boolean; value: any; isScopeOwn: boolean } {
+    if (Object.prototype.hasOwnProperty.call(context.scopes, root)) {
+      return { exists: true, value: context.scopes[root], isScopeOwn: true };
+    }
+    const base = this.getEvaluationBase();
+    const exists = root in base;
+    return { exists, value: exists ? base[root] : undefined, isScopeOwn: false };
+  }
+
+  private isContainerValue(value: any): boolean {
+    return Array.isArray(value) || (value !== null && typeof value === "object");
+  }
+
+  private normalizeBindingExpression(expression: string | undefined | null): string | null {
+    if (typeof expression !== "string") {
+      return null;
+    }
+    let value = expression.trim();
+    if (!value) {
+      return null;
+    }
+    let wrapped = false;
+    if (value.startsWith("{{") && value.endsWith("}}")) {
+      wrapped = true;
+      value = value.slice(2, -2).trim();
+    }
+    if (
+      !wrapped &&
+      !value.startsWith("$") &&
+      !value.startsWith("self.") &&
+      !value.startsWith("$self.")
+    ) {
+      return null;
+    }
+    value = value
+      .replace(/^\$self\./, "")
+      .replace(/^self\./, "")
+      .replace(/^\$/, "")
+      .trim();
+    return value || null;
+  }
+
+  private isEmptyDataShape(value: any): boolean {
+    if (value === undefined || value === null || value === "") {
+      return true;
+    }
+    if (Array.isArray(value)) {
+      return value.length === 0;
+    }
+    if (value && typeof value === "object") {
+      const entries = Object.values(value);
+      if (entries.length === 0) {
+        return true;
+      }
+      return entries.every((item) => this.isEmptyDataShape(item));
+    }
+    return false;
+  }
+
+  private isPendingTextBinding(
+    value: string | undefined | null,
+    context: RenderContext,
+  ): boolean {
+    if (!value || !this.normalizeBindingExpression(value)) {
+      return false;
+    }
+    return this.isPendingExpression(value, context, "text");
+  }
+
   private resolveProps(
     node: NormalizedNode,
     context: RenderContext,
@@ -440,7 +873,7 @@ export class RenderKernel {
     const componentState = this.viewStateStore.getComponentState(instanceKey);
     const props = Object.fromEntries(
       Object.entries(node.attributes)
-        .filter(([key]) => key !== "expression")
+        .filter(([key]) => key !== "expression" && key !== "skeleton" && key !== "skeleton_rows")
         .map(([key, value]) => [key, this.resolveBindingValue(value, context.scopes, instanceKey)])
     );
     const inputContext = this.resolveInputContext(node, props, componentState);
@@ -532,6 +965,7 @@ export class RenderKernel {
       children: node.children
         .map((child, index) =>
           this.buildVirtualTree(child, {
+            ...context,
             templatePath: `${context.templatePath}.${node.id}.${index}`,
             scopes: context.scopes,
           })

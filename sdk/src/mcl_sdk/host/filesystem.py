@@ -106,6 +106,36 @@ def parse_space_md(content: str) -> SpaceManifest:
     )
 
 
+def set_space_manifest_name(content: str, name: str) -> str:
+    """Return ``SPACE.md`` content with its frontmatter ``name`` set.
+
+    The body, description, and every other frontmatter key are preserved. A
+    missing frontmatter block is created; a missing ``name`` key is inserted.
+    The value is JSON-quoted so names containing ``:``, quotes, or ``#`` survive
+    the tiny frontmatter parser.
+    """
+
+    value = json.dumps(name, ensure_ascii=False)
+    text = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if lines and lines[0].strip() == "---":
+        try:
+            end = next(index for index in range(1, len(lines)) if lines[index].strip() == "---")
+        except StopIteration:
+            end = -1
+        if end > 0:
+            for index in range(1, end):
+                key, separator, _ = lines[index].partition(":")
+                if separator and key.strip().casefold() == "name":
+                    lines[index] = f"name: {value}"
+                    return "\n".join(lines)
+            lines.insert(end, f"name: {value}")
+            return "\n".join(lines)
+    body = text.lstrip("\n")
+    header = f"---\nname: {value}\n---\n"
+    return f"{header}\n{body}" if body else header
+
+
 def _safe_relative_path(raw: str) -> PurePosixPath:
     if not isinstance(raw, str) or "\x00" in raw:
         raise FileSpaceError("INVALID_PATH", "Path must be a JSON string")

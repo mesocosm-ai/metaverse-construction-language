@@ -199,6 +199,90 @@ export class ThemeInjector {
       `;
       ownerDocument.head.appendChild(styleEl);
     }
+    // Skeleton placeholder styles live in their own style element so a hot
+    // reload of the runtime cannot keep a stale skeleton stylesheet alive.
+    const skeletonStyleId = "mcl-v2-skeleton-styles";
+    let skeletonStyle = ownerDocument.getElementById(skeletonStyleId) as HTMLStyleElement | null;
+    if (!skeletonStyle) {
+      skeletonStyle = ownerDocument.createElement("style");
+      skeletonStyle.id = skeletonStyleId;
+      skeletonStyle.setAttribute("data-mcl-skeleton-styles", "true");
+      ownerDocument.head.appendChild(skeletonStyle);
+    }
+    skeletonStyle.textContent = `
+      .mcl-skeleton {
+        --mcl-skeleton-base: rgba(127, 127, 127, 0.16);
+        --mcl-skeleton-highlight: rgba(255, 255, 255, 0.38);
+        display: inline-block;
+        box-sizing: border-box;
+        background-color: var(--mcl-skeleton-base);
+        background-image: linear-gradient(
+          90deg,
+          transparent 0%,
+          var(--mcl-skeleton-highlight) 50%,
+          transparent 100%
+        );
+        background-size: 200% 100%;
+        background-repeat: no-repeat;
+        border-radius: var(--mcl-skeleton-radius, 6px);
+        opacity: 1;
+        animation:
+          mcl-skeleton-reveal 180ms ease-out 140ms both,
+          mcl-skeleton-pulse 1.6s ease-in-out 320ms infinite;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      .mcl-skeleton[data-mcl-skeleton="text"] {
+        width: var(--mcl-skeleton-width, 6ch);
+        height: 0.82em;
+        vertical-align: middle;
+        border-radius: 4px;
+      }
+
+      .mcl-skeleton[data-mcl-skeleton="block"],
+      .mcl-skeleton[data-mcl-skeleton="markdown"] {
+        display: block;
+        width: 100%;
+        min-height: 1em;
+      }
+
+      .mcl-skeleton[data-mcl-skeleton="chart"] {
+        display: block;
+        width: 100%;
+        min-height: 200px;
+        border-radius: 12px;
+      }
+
+      .mcl-skeleton[data-mcl-skeleton="media"] {
+        display: block;
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        min-height: 96px;
+        border-radius: 10px;
+      }
+
+      .mcl-skeleton-row {
+        pointer-events: none;
+      }
+
+      @keyframes mcl-skeleton-reveal {
+        from { opacity: 0; }
+        to { opacity: 1; }
+      }
+
+      @keyframes mcl-skeleton-pulse {
+        0% { background-position: 0% 0; }
+        100% { background-position: -200% 0; }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .mcl-skeleton {
+          animation: none;
+          opacity: 1;
+        }
+      }
+    `;
     container.classList.add("mcl-root");
   }
 }

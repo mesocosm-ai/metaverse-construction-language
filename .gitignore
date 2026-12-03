@@ -22,3 +22,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.log
+
+# Packed plugin tarballs are release artifacts, never sources
+*.tgz

@@ -17,13 +17,24 @@ from .mcl_compiler import MCLCompilerService, apply_chart_artifacts, mark_user_s
 from ...domain.contract.schema import SourceRange
 
 class CompileRequest:
-    def __init__(self, source_code: str, language_type: LanguageType, contract_version: str, profile_name: str, target: str):
+    def __init__(
+        self,
+        source_code: str,
+        language_type: LanguageType,
+        contract_version: str,
+        profile_name: str,
+        target: str,
+        page_namespace: Optional[str] = None,
+    ):
         self.request_id = uuid.uuid4().hex
         self.source_code = source_code
         self.language_type = language_type
         self.contract_version = contract_version
         self.profile_name = profile_name
         self.target = target
+        # A page-compilable caller supplies a stable namespace derived from the
+        # route and source hash so per-page CSS never collides.
+        self.page_namespace = page_namespace
 
 class CompileOrchestrator:
     def __init__(self):
@@ -67,7 +78,7 @@ class CompileOrchestrator:
             render_artifacts, compile_diags = compiler.compile(
                 recovered_ast,
                 request.contract_version,
-                f"mcl-page-{snapshot_id[:8]}",
+                request.page_namespace or f"mcl-page-{snapshot_id[:8]}",
                 compatibility_profile=profile,
             )
             diagnostics.extend(compile_diags)
