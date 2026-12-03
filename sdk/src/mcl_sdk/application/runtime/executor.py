@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from threading import RLock, Thread
 from types import SimpleNamespace
 from typing import Callable, Dict, Any, Iterable, List, Optional, Set
-from pydantic import BaseModel, Field
+from mcl_sdk.model import BaseModel, Field
 from ...domain.contract.fallback import FallbackAction, FallbackStage, FallbackCategory, FallbackImpactScope
 from ...domain.contract.error import ServiceErrorObject, ErrorCategory
 from ...domain.contract.schema import ExecutionIRMethod

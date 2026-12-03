@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Dict, Any, List, Optional
-from pydantic import BaseModel, Field
+from mcl_sdk.model import BaseModel, Field
 from ...domain.contract.schema import (
     LanguageType,
     ScheduleExecutionRecord,

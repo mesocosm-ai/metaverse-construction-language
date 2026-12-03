@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import List, Dict, Any, Optional
-from pydantic import BaseModel, Field, model_validator
+from mcl_sdk.model import BaseModel, Field, model_validator
 
 class LanguageType(str, Enum):
     MCL = "MCL"

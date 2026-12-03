@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import Optional, Any
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 
 class ErrorCategory(str, Enum):
     CONTRACT_ERROR = "契约错误"

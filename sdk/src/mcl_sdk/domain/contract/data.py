@@ -16,7 +16,7 @@ import json
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
-from pydantic import BaseModel, Field
+from mcl_sdk.model import BaseModel, Field
 
 DEFAULT_QUERY_LIMIT = 50
 MAX_QUERY_LIMIT = 500

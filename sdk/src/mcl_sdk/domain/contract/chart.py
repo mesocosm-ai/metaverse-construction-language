@@ -1,7 +1,7 @@
 from enum import Enum
 from typing import Any, Dict, List, Optional, Set
 
-from pydantic import BaseModel, Field
+from mcl_sdk.model import BaseModel, Field
 
 
 SUPPORTED_CHART_TYPES = {"line", "bar", "area", "pie", "scatter", "radar", "candlestick"}

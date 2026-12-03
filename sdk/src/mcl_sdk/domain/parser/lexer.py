@@ -1,6 +1,6 @@
 import re
 from typing import List
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 from ..contract.schema import SourceRange
 
 class Token(BaseModel):

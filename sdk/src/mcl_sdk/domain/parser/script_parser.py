@@ -2,7 +2,7 @@ import ast
 import json
 import re
 from typing import Dict, Any, List, Optional
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 
 
 class ScriptMethodAST(BaseModel):

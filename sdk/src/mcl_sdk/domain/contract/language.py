@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 from typing import List, Dict, Any
 from .schema import LanguageType
 

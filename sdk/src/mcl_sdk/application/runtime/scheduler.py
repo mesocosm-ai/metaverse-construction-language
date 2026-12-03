@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 
 from ...domain.contract.cron_expression import cron_expression_error
 from ...domain.contract.schema import (

@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import List, Optional
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 
 class FallbackStage(str, Enum):
     NORMALIZATION = "规范化"

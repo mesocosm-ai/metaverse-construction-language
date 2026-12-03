@@ -1,6 +1,6 @@
 import uuid
 from typing import Dict, Any, List, Optional
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 from ...domain.contract.schema import LanguageType
 from ...application.compiler.snapshot import CompileSnapshot
 from ...domain.contract.diagnostics import DiagnosticItem

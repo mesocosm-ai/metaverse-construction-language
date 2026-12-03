@@ -21,7 +21,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode
 
-from pydantic import BaseModel, Field
+from mcl_sdk.model import BaseModel, Field
 
 PAGE_EXTENSION = ".mcl"
 ENTRY_SOURCE_PATH = "main.mcl"

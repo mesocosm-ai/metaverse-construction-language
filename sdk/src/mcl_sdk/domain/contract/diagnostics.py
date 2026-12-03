@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import Optional, List
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 from .schema import SourceRange
 
 class DiagnosticSeverity(str, Enum):

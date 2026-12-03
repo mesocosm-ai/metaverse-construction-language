@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import List, Dict, Any, Optional
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 from ...domain.contract.schema import ASTNode, IRNode, MCLRenderArtifacts
 from ...domain.contract.diagnostics import DiagnosticItem
 

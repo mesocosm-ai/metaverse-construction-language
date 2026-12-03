@@ -1,5 +1,5 @@
 from enum import Enum
-from pydantic import BaseModel
+from mcl_sdk.model import BaseModel
 
 class RiskThreshold(str, Enum):
     LOW = "低"

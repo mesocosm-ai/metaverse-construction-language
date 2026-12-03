@@ -4,7 +4,7 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Set
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from mcl_sdk.model import BaseModel, ConfigDict, Field, model_validator
 
 from .compatibility import CompatibilityProfile
 

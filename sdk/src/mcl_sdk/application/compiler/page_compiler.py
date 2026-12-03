@@ -15,7 +15,7 @@ import hashlib
 from collections import OrderedDict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from pydantic import BaseModel, Field
+from mcl_sdk.model import BaseModel, Field
 
 from ...domain.contract.diagnostics import DiagnosticItem, DiagnosticSeverity
 from ...domain.contract.pages import (
