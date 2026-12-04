@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socketserver
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,23 @@ from ..domain.contract.skill import agent_session_result
 from ..host.filesystem import FileSpaceError
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
+
+
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer without the blocking reverse-DNS lookup.
+
+    ``HTTPServer.server_bind`` calls ``socket.getfqdn(host)`` to fill
+    ``server_name``. On a machine with no working resolver (CI runners, offline
+    installs) that lookup can stall startup for tens of seconds before the
+    socket is even bound. The host is loopback-only, so the bound address is a
+    perfectly good server name.
+    """
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 def _space_summary(space) -> Dict[str, Any]:
@@ -650,7 +668,7 @@ def make_handler(host: ReferenceHost):
 
 def serve(spaces_root: str, host: str = "127.0.0.1", port: int = 8765, token: str = "") -> None:
     backend = ReferenceHost(spaces_root, token=token)
-    server = ThreadingHTTPServer((host, port), make_handler(backend))
+    server = _LoopbackHTTPServer((host, port), make_handler(backend))
     print(f"MCL Space reference host listening on http://{host}:{server.server_port}", flush=True)
     try:
         server.serve_forever()

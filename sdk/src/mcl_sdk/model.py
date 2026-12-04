@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import datetime as _datetime
 import enum
+import inspect as _inspect
 from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Tuple
 
 _UNSET = object()
@@ -84,7 +85,14 @@ class BaseModel:
         super().__init_subclass__(**kwargs)
         fields: Dict[str, FieldInfo] = {}
         for base in reversed(cls.__mro__):
-            annotations = base.__dict__.get("__annotations__") or {}
+            # Python 3.14 defers class annotations (PEP 649): the class dict no
+            # longer carries a plain `__annotations__` mapping until it is
+            # evaluated. `inspect.get_annotations` reads both layouts and never
+            # evaluates string annotations.
+            try:
+                annotations = _inspect.get_annotations(base, eval_str=False)
+            except (AttributeError, TypeError):
+                annotations = {}
             for name, annotation in annotations.items():
                 if name.startswith("_") or name == "model_config":
                     continue
