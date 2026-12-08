@@ -203,4 +203,4 @@ f-string、`await`、赋值表达式、推导式（list/dict/set/generator）。
 | `MCL_PROFILE` | 关 | 打开响应 `timings` |
 
 预算由一次最外层调用共享：嵌套调用计入同一个 `ExecutionBudget`，`finally`
-里归还深度。`legacy` 模式也受深度与截止时间检查约束。
+里归还深度。`legacy` 模式只继承调用深度限制；步数预算、墙钟超时与取消检查只在解释器路径上生效（解释器每一步都能插桩，`exec` 不能）。
