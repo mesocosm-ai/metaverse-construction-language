@@ -12,6 +12,7 @@ export class EventBridge {
   private viewStateStore: ViewStateStore;
   private spaceId: string;
   private getSnapshotId: () => string;
+  private getRoutePath: () => string;
   private contractVersion: string;
 
   constructor(
@@ -20,13 +21,15 @@ export class EventBridge {
     contractVersion: string,
     getSnapshotId: () => string,
     serviceBridge?: ServiceBridgeAdapter,
-    _clientActionAdapter?: ClientActionAdapter
+    _clientActionAdapter?: ClientActionAdapter,
+    getRoutePath?: () => string
   ) {
     this.viewStateStore = viewStateStore;
     this.spaceId = spaceId;
     this.contractVersion = contractVersion;
     this.getSnapshotId = getSnapshotId;
     this.serviceBridge = serviceBridge;
+    this.getRoutePath = getRoutePath ?? (() => "/");
   }
 
   public async triggerAction(
@@ -61,6 +64,7 @@ export class EventBridge {
         currentSnapshotId: this.getSnapshotId(),
         componentContextMap,
         originatedFromUserGesture,
+        route: this.getRoutePath(),
       }, onState);
 
       if (!response.isSuccess) {
@@ -76,6 +80,8 @@ export class EventBridge {
             : undefined,
           stateRemovedKeys: response.stateRemovedKeys,
           dataVersion: response.dataVersion,
+          route: response.route,
+          stateVersion: response.stateVersion,
         };
       }
 
@@ -120,6 +126,8 @@ export class EventBridge {
         dataVersion: response.dataVersion,
         streamed: response.streamed,
         fallbackActionList: response.fallbackActionList ?? [],
+        route: response.route,
+        stateVersion: response.stateVersion,
       };
     } catch (error: any) {
       return {

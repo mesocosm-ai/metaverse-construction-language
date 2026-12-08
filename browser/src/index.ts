@@ -125,7 +125,8 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       config.contractVersion,
       () => this.viewStateStore.getSnapshotId(),
       config.serviceBridgeAdapter,
-      config.clientActionAdapter
+      config.clientActionAdapter,
+      () => this.routePath
     );
     
     const adapter = config.renderAdapterType === "dom" 
@@ -168,6 +169,10 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       }
     );
 
+    this.renderKernel.setEventDispatch(
+      config.eventDispatch
+        ?? (isRuntimeV2Contract(config.contractVersion) ? "nearest" : "bubble")
+    );
     this.styleRuntime.injectDefaultStyles();
     this.documentHidden = typeof document !== "undefined" ? Boolean(document.hidden) : false;
     if (typeof document !== "undefined" && document.addEventListener) {
@@ -716,6 +721,23 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
         onInterimState
       );
       if (result.isSuccess) {
+        // Runtime V2: a response that belongs to another route is stale even if
+        // its sequence is current (for example after a host-driven navigation).
+        // Drop its page state; never paint it onto the new page.
+        if (result.route && normalizeRoutePath(result.route) !== normalizeRoutePath(this.routePath)) {
+          this.pushDiagnostic({
+            severity: "Warning",
+            code: "STALE_ROUTE_RESPONSE",
+            message: `Discarded a response for ${result.route} on ${this.routePath}`,
+          });
+          this.rollbackOptimisticIfUnchanged(
+            optimisticState,
+            optimisticPreviousState,
+            result.requestId,
+            action.componentId,
+          );
+          return { requestId: result.requestId, _staleRoute: result.route };
+        }
         if (settlesDataPhase) {
           // End the phase before the state render so the final paint is live.
           this.finishDataPhase(false);
@@ -1457,4 +1479,20 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.iframeRenderHost.destroy();
     this.iframeRenderHost = null;
   }
+}
+
+
+/** Runtime V2 contract versions start at 2.1.0 (nearest event dispatch, diff patches). */
+function isRuntimeV2Contract(version: string | undefined): boolean {
+  const parts = String(version ?? "").split(".").map((part) => Number.parseInt(part, 10));
+  if (parts.length < 2 || Number.isNaN(parts[0]) || Number.isNaN(parts[1])) {
+    return false;
+  }
+  return parts[0] > 2 || (parts[0] === 2 && parts[1] >= 1);
+}
+
+function normalizeRoutePath(path: string | undefined): string {
+  const value = String(path ?? "/").split("?")[0].trim();
+  if (!value || value === "/") return "/";
+  return "/" + value.replace(/\\/g, "/").split("/").filter(Boolean).join("/");
 }

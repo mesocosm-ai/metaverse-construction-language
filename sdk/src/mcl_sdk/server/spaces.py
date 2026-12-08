@@ -47,6 +47,9 @@ class ReferenceSpace:
     data_version: int
     pages: dict = None
     page_index: SpacePageIndex = None
+    # Runtime V2 rollout mode from SPACE.md (``strict``/``compat``/``legacy``);
+    # empty means the host default applies.
+    runtime_mode: str = ""
 
     def page_source(self, route: str) -> str:
         pages = self.pages or {}
@@ -85,6 +88,10 @@ class ReferenceSpaces:
         mcs_source = self._read_optional(space, "main.mcs")
         data, data_version = self._read_data(root)
         pages = self._read_pages(space)
+        try:
+            runtime_mode = str(self.sources.read_space_md(space).runtime or "")
+        except Exception:
+            runtime_mode = ""
         result = ReferenceSpace(
             ref=space,
             root=root,
@@ -94,6 +101,7 @@ class ReferenceSpaces:
             data_version=data_version,
             pages=pages,
             page_index=derive_page_index(pages.keys(), route_sources=pages),
+            runtime_mode=runtime_mode,
         )
         self._space_cache[space.path] = (fingerprint, result)
         return result

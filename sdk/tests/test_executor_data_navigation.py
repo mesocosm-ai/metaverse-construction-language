@@ -43,6 +43,23 @@ def broken_db:
     @flow:
         db.update("kb_nodes", "missing", {"name": "x"})
         return {"unreachable": True}
+
+def assign_whole_document:
+    @flow:
+        self.data = {"reports": {"count": 9}}
+        return {"ok": True}
+
+def mutate_then_assign:
+    @flow:
+        data = self.data
+        data["reports"]["count"] = 5
+        self.data = data
+        return {"ok": True}
+
+def clear_document:
+    @flow:
+        self.data = {}
+        return {"ok": True}
 """
 
 
@@ -92,6 +109,32 @@ class ExecutorDataTests(unittest.TestCase):
         self.assertTrue(result.is_success)
         self.assertEqual(result.space_data_patch, {})
         self.assertFalse(result.is_data_dirty)
+
+    def test_whole_document_assignment_reports_patch_and_removals(self) -> None:
+        result = self._execute(
+            "assign_whole_document",
+            {"reports": {"count": 1}, "unused": {"blob": "x"}},
+        )
+        self.assertTrue(result.is_success, result.structured_error)
+        self.assertEqual(result.space_data_patch, {"reports": {"count": 9}})
+        self.assertEqual(result.removed_roots, ["unused"])
+        self.assertTrue(result.is_data_dirty)
+
+    def test_mutate_then_assign_keeps_the_inplace_change(self) -> None:
+        result = self._execute(
+            "mutate_then_assign",
+            {"reports": {"count": 1}},
+        )
+        self.assertTrue(result.is_success, result.structured_error)
+        self.assertEqual(result.space_data_patch, {"reports": {"count": 5}})
+        self.assertTrue(result.is_data_dirty)
+
+    def test_clear_document_reports_removed_roots(self) -> None:
+        result = self._execute("clear_document", {"a": 1, "b": 2})
+        self.assertTrue(result.is_success, result.structured_error)
+        self.assertEqual(result.space_data_patch, {})
+        self.assertEqual(result.removed_roots, ["a", "b"])
+        self.assertTrue(result.is_data_dirty)
 
     def test_full_space_data_is_opt_in(self) -> None:
         result = self._execute(
@@ -193,6 +236,62 @@ class SpaceDataProxyTests(unittest.TestCase):
         proxy = _SpaceDataProxy({"a": 1})
         proxy.replace({"a": 1, "b": 2})
         self.assertTrue(proxy.changes())
+
+    def _lazy_proxy(self, store):
+        from mcl_sdk.application.runtime.executor import _SpaceDataProxy
+
+        return _SpaceDataProxy(
+            {},
+            root_keys=store.keys(),
+            root_loader=lambda name: store[name],
+        )
+
+    def test_replacing_after_inplace_mutation_reports_change(self) -> None:
+        proxy = self._lazy_proxy({"a": 1, "b": 2})
+        data = proxy
+        data["a"] = 3
+        proxy.replace(data)
+        changes = proxy.changes()
+        self.assertEqual(changes.changed, {"a": 3})
+        self.assertEqual(changes.removed, [])
+
+    def test_replacing_with_empty_document_removes_unloaded_roots(self) -> None:
+        proxy = self._lazy_proxy({"a": 1, "b": 2})
+        proxy.replace({})
+        changes = proxy.changes()
+        self.assertEqual(changes.removed, ["a", "b"])
+        self.assertEqual(changes.changed, {})
+        self.assertEqual(proxy.keys(), [])
+
+    def test_replacing_with_partial_document_reports_changed_and_removed(self) -> None:
+        proxy = self._lazy_proxy({"a": 1, "b": 2})
+        proxy.replace({"a": 2})
+        changes = proxy.changes()
+        self.assertEqual(changes.changed, {"a": 2})
+        self.assertEqual(changes.removed, ["b"])
+
+    def test_replacing_with_identical_document_is_clean(self) -> None:
+        proxy = self._lazy_proxy({"a": 1, "b": 2})
+        proxy.replace({"a": 1, "b": 2})
+        changes = proxy.changes()
+        self.assertEqual(changes.changed, {})
+        self.assertEqual(changes.removed, [])
+
+    def test_clear_removes_unloaded_roots(self) -> None:
+        proxy = self._lazy_proxy({"a": 1, "b": 2})
+        proxy.clear()
+        changes = proxy.changes()
+        self.assertEqual(changes.removed, ["a", "b"])
+        self.assertEqual(changes.changed, {})
+
+    def test_replacing_under_overlay_tracks_only_this_assignment(self) -> None:
+        proxy = self._lazy_proxy({"a": 1, "b": 2})
+        proxy.begin_overlay_tracking()
+        proxy.replace({"a": 5})
+        self.assertEqual(proxy.overlay_keys(), ["a", "b"])
+        changes = proxy.changes()
+        self.assertEqual(changes.changed, {"a": 5})
+        self.assertEqual(changes.removed, ["b"])
 
 
 if __name__ == "__main__":

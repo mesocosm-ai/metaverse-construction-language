@@ -1,0 +1,51 @@
+def foo:
+    @flow:
+        return {"origin": "service"}
+
+def service_only:
+    @flow:
+        return {"value": "service-value"}
+
+def page_only:
+    @flow:
+        return {"origin": "service-method-named-like-page"}
+
+def mutate_page_state:
+    @flow:
+        self.flag = "service"
+        return {"ok": True}
+
+def write_data:
+    @flow:
+        self.data["bucket"] = {"count": 1}
+        return {"ok": True}
+
+def unsupported_urllib:
+    @flow:
+        import urllib.request
+        return {"ok": False}
+
+def divide:
+    @flow:
+        try:
+            value = 1 / 0
+        except ZeroDivisionError:
+            value = -1
+        return {"value": value}
+
+def seed_task:
+    @flow:
+        db.insert("tasks", {"id": "t1", "status": "backlog"})
+        return {"ok": True}
+
+def conflict_update:
+    @flow:
+        try:
+            db.update("tasks", "t1", {"status": "done"}, expected_version=99)
+        except ValueError:
+            return {"ok": False, "conflict": True}
+        return {"ok": True}
+
+def echo_route:
+    @flow:
+        return {"path": self.route.path, "id": self.route.query.get("id")}

@@ -1,0 +1,80 @@
+<view>
+[text]
+    {
+        "id": "page_title",
+        "text": "$flag"
+    }
+[button]
+    {
+        "id": "same_name_btn",
+        "text": "same name",
+        "onClick": "foo"
+    }
+[button]
+    {
+        "id": "run_page_btn",
+        "text": "run",
+        "onClick": "run_page"
+    }
+</view>
+
+<script>
+state:
+    flag: ""
+    page_value: ""
+    service_value: ""
+
+def init:
+    @flow:
+        self.flag = "init"
+        return {"ok": True}
+
+def foo:
+    @flow:
+        return {"origin": "page"}
+
+def run_page:
+    @flow:
+        service = await mcs.foo()
+        self.service_value = service["origin"]
+        page = self.foo()
+        self.page_value = page["origin"]
+        self.flag = "ran"
+        return {"service": self.service_value, "page": self.page_value}
+
+def call_service_only:
+    @flow:
+        self.flag = "before"
+        data = await mcs.service_only()
+        self.flag = data["value"]
+        return data
+
+def call_page_only_via_mcs:
+    @flow:
+        data = await mcs.page_only()
+        return data
+
+def leak_check:
+    @flow:
+        self.flag = "page"
+        await mcs.mutate_page_state()
+        return {"flag": self.flag}
+
+def remove_flag:
+    @flow:
+        self.flag = "temp"
+        del self.flag
+        return {"ok": True}
+
+def slow_loop:
+    @flow:
+        index = 0
+        while index < 1000000:
+            index = index + 1
+        self.flag = str(index)
+        return {"index": index}
+
+def recurse_forever:
+    @flow:
+        return self.recurse_forever()
+</script>

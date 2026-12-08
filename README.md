@@ -9,7 +9,9 @@ repository is the home of the language SDK and its browser renderer:
   Space sidebar (`python -m mcl_sdk.server`).
 - `browser/` — `@mcl/browser-renderer`, the browser rendering package.
 - `scripts/mcl-reference-host.sh` — start/stop the reference host outside host.
-- `docs/` — design and integration notes.
+- `docs/` — design and integration notes, including the Runtime V2 contract
+  ([`docs/runtime-v2-contract.zh.md`](docs/runtime-v2-contract.zh.md)), migration
+  guide and baseline.
 
 The host extension (`@mcl/extension`: MCL/MCS tools, Space catalog,
 right-sidebar renderer, `/` Space reference) is a separate repository:
@@ -50,6 +52,8 @@ the tools and `/api/space/*` for the sidebar.
 ```sh
 # from the repository root, after `pip install -e 'sdk[dev]'`
 scripts/mcl-reference-host.sh start     # default spaces root ~/mcl-spaces
+# Spaces run in `compat` by default; set `runtime: strict|compat|legacy` in
+# SPACE.md or MCL_RUNTIME_MODE to change the default.
 scripts/mcl-reference-host.sh status
 scripts/mcl-reference-host.sh stop
 ```

@@ -891,9 +891,11 @@ export class RenderKernel {
       props["aria-busy"] = Boolean(componentState.isExecuting);
     }
     this.attachBuiltinInputHandlers(node, props, instanceKey, inputContext);
-    for (const [eventName, actionName] of Object.entries(node.events)) {
+    for (const [eventName, rawAction] of Object.entries(node.events)) {
+      const { handler: actionName, bubble } = this.normalizeEventEntry(rawAction);
+      if (!actionName) continue;
       const existingHandler = props[eventName];
-      props[eventName] = async (domEvent?: Event) => {
+      const eventHandler = async (domEvent?: Event) => {
         if (existingHandler) {
           await existingHandler(domEvent);
         }
@@ -938,6 +940,11 @@ export class RenderKernel {
           },
         });
       };
+      // The adapter uses these flags to dispatch the event to the nearest
+      // bound element only; `bubble: true` opts back into legacy bubbling.
+      (eventHandler as any).__mclEventAction = true;
+      (eventHandler as any).__mclBubble = bubble;
+      props[eventName] = eventHandler;
     }
     return props;
   }
@@ -998,7 +1005,8 @@ export class RenderKernel {
     if (node.listExpression) {
       bindings.push(this.createBinding("list", path, "listExpression", node.listExpression, []));
     }
-    for (const [eventName, actionName] of Object.entries(node.events)) {
+    for (const [eventName, rawAction] of Object.entries(node.events)) {
+      const { handler: actionName } = this.normalizeEventEntry(rawAction);
       bindings.push({
         bindingId: `${path}.${node.id}.${eventName}`,
         bindingType: "event",
@@ -1150,6 +1158,23 @@ export class RenderKernel {
 
   private normalizeDependencyPath(path: string): string {
     return path.replace(/^\$self\./, "").replace(/^self\./, "").replace(/^\$/, "");
+  }
+
+  /** Normalize the two supported event spellings (`"handler"` / `{handler, bubble}`). */
+  private normalizeEventEntry(raw: any): { handler: string; bubble: boolean } {
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const handler = (raw as any).handler ?? (raw as any).action ?? "";
+      return { handler: String(handler ?? "").trim(), bubble: (raw as any).bubble === true };
+    }
+    return { handler: String(raw ?? "").trim(), bubble: false };
+  }
+
+  /** Runtime V2: nearest-bound-element event dispatch (opt-out via config). */
+  public setEventDispatch(mode: "nearest" | "bubble"): void {
+    const adapter = this.adapter as any;
+    if (adapter && typeof adapter.setEventDispatch === "function") {
+      adapter.setEventDispatch(mode);
+    }
   }
 
   private parseControlExpression(

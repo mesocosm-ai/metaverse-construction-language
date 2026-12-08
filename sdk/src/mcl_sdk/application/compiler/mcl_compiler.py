@@ -4,6 +4,8 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from ...domain.contract.events import normalize_event_binding
+from ...domain.contract.layout import layout_to_styles
 from ...domain.contract.diagnostics import (
     DiagnosticItem,
     DiagnosticSeverity,
@@ -189,6 +191,18 @@ class ViewCompiler:
             text_content = node.properties.get("text")
         if text_content is None:
             text_content = static_attributes.get("text")
+        layout = static_attributes.pop("layout", None)
+        layout_styles: Dict[str, Any] = {}
+        if layout is not None:
+            layout_styles, unknown_layout = layout_to_styles(layout)
+            if unknown_layout:
+                self.diagnostics.append(
+                    self._make_diag(
+                        "MCL-LAYOUT-001",
+                        f"layout 中无法识别的键: {', '.join(str(item) for item in unknown_layout)}",
+                        node.source_range,
+                    )
+                )
         view_node = ViewIRNode(
             node_id=node.node_id,
             node_kind="component",
@@ -196,6 +210,7 @@ class ViewCompiler:
             render_role=render_role,
             target_html_tag=metadata.get("target_tag", "div"),
             static_attributes=static_attributes,
+            styles=layout_styles,
             dynamic_slots=dynamic_slots,
             event_definitions=event_defs,
             default_css_classes=metadata.get("default_css_classes", []),
@@ -363,13 +378,25 @@ class ViewCompiler:
 
     def _collect_events(self, node: ASTNode, metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
         event_defs = []
-        for event_name, method_name in node.properties.get("events", {}).items():
+        for event_name, raw_handler in node.properties.get("events", {}).items():
+            handler, bubble = normalize_event_binding(raw_handler)
+            if not handler:
+                self.diagnostics.append(
+                    self._make_diag(
+                        "MCL-EVENT-001",
+                        f"事件 {event_name} 缺少 handler",
+                        DiagnosticSeverity.ERROR,
+                        node.source_range,
+                    )
+                )
+                continue
             dom_event = event_name[2:].lower() if event_name.startswith("on") else event_name
             event_def = {
                 "event_id": f"evt_{node.node_id}_{dom_event}",
                 "target_node_id": node.node_id,
                 "event_name": dom_event,
-                "method_name": method_name,
+                "method_name": handler,
+                "bubble": bubble,
                 "component_name": node.properties.get("componentName"),
                 "mutex_policy": "component",
                 "supported": dom_event in metadata.get("supported_events", []),

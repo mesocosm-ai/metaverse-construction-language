@@ -82,11 +82,17 @@ def test_lists_file_spaces(host):
 def test_start_payload_has_runtime_contract(host):
     base, _ = host
     payload = _get(base, "/api/space/spaces/alpha/runtime/start")
-    assert payload["contract_version"] == "2.0.0"
+    assert payload["contract_version"] == "2.1.0"
     assert payload["ir_tree"]["node_type"]
     assert payload["snapshot_id"]
     assert payload["error"] == ""
     assert payload["render_host_config"]["host_type"] == "iframe"
+    # Runtime V2 advertises how the Space is being executed so a space-level
+    # rollback (legacy) is observable from the renderer side.
+    runtime = payload["runtime"]
+    assert runtime["mode"] in {"strict", "compat", "legacy"}
+    assert runtime["state_patch"] in {"diff", "full"}
+    assert runtime["event_dispatch"] in {"nearest", "bubble"}
 
 
 def test_context_and_missing_space(host):
@@ -355,6 +361,69 @@ def test_read_only_invoke_does_not_rewrite_data_json(host, spaces_root: Path):
     assert response["isPersisted"] is False
     assert "spaceDataObject" not in response
     assert before == after
+
+
+def test_whole_data_assignment_persists_and_removes_dropped_roots(host, spaces_root: Path):
+    base, _ = host
+    alpha = spaces_root / "alpha"
+    (alpha / "data.json").write_text(json.dumps({
+        "version": 1,
+        "data": {"a": 1, "b": {"kept": True}},
+    }), encoding="utf-8")
+    (alpha / "main.mcs").write_text(
+        "def reset:\n    @flow:\n        self.data = {\"a\": 10}\n        return {\"ok\": True}\n",
+        encoding="utf-8",
+    )
+    started = _get(base, "/api/space/spaces/alpha/runtime/start")
+    response = _post(base, "/api/space/spaces/alpha/runtime/invoke", {
+        "spaceId": "alpha",
+        "methodName": "reset",
+        "inputParameters": {},
+        "currentSnapshotId": started["snapshot_id"],
+    })
+    assert response["isSuccess"] is True
+    assert response["isPersisted"] is True
+    assert response["dataPatch"] == {"a": 10}
+    assert response["dataRemovedRoots"] == ["b"]
+
+    persisted = json.loads((alpha / "data.json").read_text(encoding="utf-8"))
+    assert persisted["version"] == 2
+    assert persisted["data"] == {"a": 10}
+
+    # A fresh read of the Space sees the persisted document, not the in-memory
+    # value of the invoke that wrote it.
+    restarted = _get(base, "/api/space/spaces/alpha/runtime/start")
+    assert restarted["data_keys"] == ["a"]
+
+
+def test_mutate_then_assign_persists_the_inplace_change(host, spaces_root: Path):
+    base, _ = host
+    alpha = spaces_root / "alpha"
+    (alpha / "data.json").write_text(json.dumps({
+        "version": 1,
+        "data": {"reports": {"count": 1}},
+    }), encoding="utf-8")
+    (alpha / "main.mcs").write_text(
+        "def bump:\n"
+        "    @flow:\n"
+        "        data = self.data\n"
+        "        data[\"reports\"][\"count\"] = 7\n"
+        "        self.data = data\n"
+        "        return {\"count\": data[\"reports\"][\"count\"]}\n",
+        encoding="utf-8",
+    )
+    started = _get(base, "/api/space/spaces/alpha/runtime/start")
+    response = _post(base, "/api/space/spaces/alpha/runtime/invoke", {
+        "spaceId": "alpha",
+        "methodName": "bump",
+        "inputParameters": {},
+        "currentSnapshotId": started["snapshot_id"],
+    })
+    assert response["isSuccess"] is True
+    assert response["isPersisted"] is True
+    assert response["dataPatch"] == {"reports": {"count": 7}}
+    persisted = json.loads((alpha / "data.json").read_text(encoding="utf-8"))
+    assert persisted["data"] == {"reports": {"count": 7}}
 
 
 def test_inspect_data_is_schema_only_until_queried(host, spaces_root: Path):

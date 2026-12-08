@@ -41,7 +41,7 @@ from mcl_sdk.application.compiler.page_compiler import PageArtifactCompiler
 artifact = PageArtifactCompiler().compile_page(
     route="/sub_pages/kb",
     source=source_text,
-    contract_version="2.0.0",
+    contract_version="2.1.0",
 )
 ```
 
@@ -89,6 +89,9 @@ def open_sibling:
 | `self.data[root]` | 小配置、页面少量状态 | 只读/写本次访问的根 |
 | `db.get/query/count/insert/update/delete/batch` | 大集合、树、列表 | 只读写本次记录 |
 
+`self.data = {...}` 是**整份文档替换**：新文档中不存在的根会被删除；只更新部分根请用
+`self.data["key"] = value` 或 `self.data.update({...})`，避免误删其它根。
+
 宿主提供存储适配器（`mcl_sdk.application.runtime.datastore.DataStorePort`）。
 参考实现是 `InMemoryDataStore`；桌面端用按根文档 + 记录表实现。未配置适配器时
 `db` 返回结构化错误 `DATA_STORE_UNAVAILABLE`。
@@ -105,9 +108,27 @@ db.update("kb_nodes", node_id, {"name": "x"}, expected_version=3)  # 冲突抛 C
 字段；`where` 支持 `$eq/$ne/$gt/$gte/$lt/$lte/$in/$nin/$like/$exists`；一个方法内的
 写入是一个事务。
 
-## 4. 运行时返回值
+## 4. 页面/服务命名空间与路由解析
 
-一次 `runtime.invoke` 只返回变化：
+Runtime V2 起，页面脚本方法与 MCS 方法各自一个命名空间：
+
+| 写法 | 解析到 |
+| --- | --- |
+| 页面方法里的 `self.foo(...)` | 当前路由的页面方法 |
+| 页面方法里的 `mcs.foo(...)` / `self.call("foo")` | 服务方法 |
+| MCS 方法里的 `self.foo(...)` / `self.call("foo")` | 服务方法 |
+
+同名不再互相覆盖；页面 `self.<服务方法>` 与 `mcs.<页面方法>` 都是编译期错误
+（`MCL-DISPATCH-002/003`），运行期返回 `METHOD_NAMESPACE_MISMATCH`。
+
+页面动作按 `(space, route)` 解析快照：未打开过的子页会在首次动作时按需编译，
+**不会**回退入口快照；页面不存在返回 `PAGE_NOT_FOUND`。
+
+## 5. 运行时返回值
+
+`statePatch` 默认是**差异补丁**（只含本次变更的根），`stateRemovedKeys` 列出
+删除的根；`returnData` 是方法返回值。`legacy` 模式下两者都回到整份页面状态的
+旧语义。
 
 ```json
 {
@@ -123,6 +144,11 @@ db.update("kb_nodes", node_id, {"name": "x"}, expected_version=3)  # 冲突抛 C
 }
 ```
 
-完整文档只在 bootstrap（`runtime/start`）、显式状态读取（`runtime/state`）或调用方
+完整文档只在 bootstrap（`runtime/start`）、显式状态读取（`get_state`）或调用方
 主动要求时返回。`statePatch` 同时包含脚本状态与数据根的变化，因此旧的浏览器补丁管线
 无需改动。
+
+`runtime/start` / `runtime/page` 的响应带 `runtime` 块（模式、契约版本、
+`state_patch` 粒度、事件分派策略、方法能力统计）。完整契约见
+[`runtime-v2-contract.zh.md`](./runtime-v2-contract.zh.md)，灰度与回退见
+[`runtime-v2-migration.zh.md`](./runtime-v2-migration.zh.md)。

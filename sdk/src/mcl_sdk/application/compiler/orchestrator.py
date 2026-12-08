@@ -25,6 +25,7 @@ class CompileRequest:
         profile_name: str,
         target: str,
         page_namespace: Optional[str] = None,
+        runtime_mode: object = "legacy",
     ):
         self.request_id = uuid.uuid4().hex
         self.source_code = source_code
@@ -35,6 +36,10 @@ class CompileRequest:
         # A page-compilable caller supplies a stable namespace derived from the
         # route and source hash so per-page CSS never collides.
         self.page_namespace = page_namespace
+        # ``legacy`` keeps the pre-v2 compile output.  ``compat``/``strict``
+        # additionally project every method into the structured execution IR
+        # and record which executor may run it.
+        self.runtime_mode = str(getattr(runtime_mode, "value", runtime_mode) or "legacy")
 
 class CompileOrchestrator:
     def __init__(self):
@@ -68,7 +73,11 @@ class CompileOrchestrator:
         stage_statuses.append({"stage": "SemanticRecovery", "status": "SUCCESS"})
         
         # 4. IR Generation
-        ir_projector = IRProjector(request.language_type, compatibility_profile=profile)
+        ir_projector = IRProjector(
+            request.language_type,
+            compatibility_profile=profile,
+            runtime_mode=request.runtime_mode,
+        )
         ir_node = None
         executable_artifacts = None
         render_artifacts = None
@@ -116,7 +125,8 @@ class CompileOrchestrator:
             ir_node=ir_node,
             executable_artifacts=executable_artifacts,
             render_artifacts=render_artifacts,
-            last_success_snapshot_id=self.last_success_snapshot_id
+            last_success_snapshot_id=self.last_success_snapshot_id,
+            runtime_mode=request.runtime_mode,
         )
 
     def _normalization_diagnostics(self, normalizer: SourceNormalizer) -> List[DiagnosticItem]:

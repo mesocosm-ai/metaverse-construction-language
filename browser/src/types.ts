@@ -2,6 +2,11 @@
 export type DataPhase = "loading" | "ready";
 
 export interface BrowserRenderSDKConfig {
+  /**
+   * Event dispatch semantics. Defaults to `nearest` for contract >= 2.1 and
+   * `bubble` for 2.0 (pre-v2).
+   */
+  eventDispatch?: "nearest" | "bubble";
   contractVersion: string;
   compatibilityProfileName: string;
   serviceBridgeAdapter?: ServiceBridgeAdapter;
@@ -265,6 +270,9 @@ export interface EventDispatchResult {
   blockedByMutex?: boolean;
   streamed?: boolean;
   reconciledState?: boolean;
+  /** Runtime V2: route that produced this response; a mismatch means it is stale. */
+  route?: string;
+  stateVersion?: number;
 }
 
 export interface BrowserRuntimeSnapshot {
@@ -352,6 +360,8 @@ export interface ServiceBridgeRequest {
   componentContextMap?: Record<string, RuntimeComponentHandle>;
   expectedDataVersion?: number;
   originatedFromUserGesture?: boolean;
+  /** Runtime V2: the route the action was dispatched from. */
+  route?: string;
 }
 
 export interface SkillInvocationRequest {
@@ -372,6 +382,9 @@ export interface ServiceBridgeResponse {
   clientActionList?: ClientAction[];
   streamed?: boolean;
   reconciledState?: boolean;
+  /** Runtime V2: route that produced this response; a mismatch means it is stale. */
+  route?: string;
+  stateVersion?: number;
 }
 
 export interface InterimStateEvent {

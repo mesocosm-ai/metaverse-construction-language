@@ -1,5 +1,6 @@
 from .schema import (
     LanguageType, SourceRange, ASTNode, SemanticTag, IRNode, ExecutionIRMethod,
+    RuntimeMode, ExecutionMode, MethodNamespace,
     ViewIRNode, HTMLStructureArtifact, CSSStyleArtifact, JSRuntimeArtifact,
     MCLRenderArtifacts
 )
@@ -47,6 +48,7 @@ from .chart import (
 
 __all__ = [
     "LanguageType", "SourceRange", "ASTNode", "SemanticTag", "IRNode", "ExecutionIRMethod",
+    "RuntimeMode", "ExecutionMode", "MethodNamespace",
     "ViewIRNode", "HTMLStructureArtifact", "CSSStyleArtifact", "JSRuntimeArtifact",
     "MCLRenderArtifacts",
     "DiagnosticSeverity", "DiagnosticStage", "DiagnosticItem", "DiagnosticCatalog",

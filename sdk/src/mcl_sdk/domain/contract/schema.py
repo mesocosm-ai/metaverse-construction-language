@@ -7,6 +7,46 @@ class LanguageType(str, Enum):
     MCS = "MCS"
 
 
+class RuntimeMode(str, Enum):
+    """How a Space is executed.
+
+    ``strict``  runs only the structured interpreter: a method the interpreter
+    cannot represent is a compile-time error and is refused at invoke time.
+    ``compat``  runs the interpreter where it can and the legacy ``exec`` path
+    otherwise; the compile step still reports every gap and each invoke reports
+    which executor ran.  ``legacy`` keeps the pre-v2 flat dispatch and ``exec``.
+    """
+
+    STRICT = "strict"
+    COMPAT = "compat"
+    LEGACY = "legacy"
+
+    @classmethod
+    def parse(cls, raw: object, default: "RuntimeMode" = None) -> "RuntimeMode":
+        value = str(raw or "").strip().lower()
+        return {
+            "strict": cls.STRICT,
+            "v2": cls.STRICT,
+            "v2-strict": cls.STRICT,
+            "compat": cls.COMPAT,
+            "hybrid": cls.COMPAT,
+            "v2-compat": cls.COMPAT,
+            "legacy": cls.LEGACY,
+            "v1": cls.LEGACY,
+        }.get(value, default or cls.COMPAT)
+
+
+class ExecutionMode(str, Enum):
+    STRUCTURED = "structured"
+    LEGACY = "legacy"
+    UNSUPPORTED = "unsupported"
+
+
+class MethodNamespace(str, Enum):
+    PAGE = "page"
+    SERVICE = "service"
+
+
 class ScheduleSourceType(str, Enum):
     DECLARED = "declared"
     RUNTIME = "runtime"
@@ -114,6 +154,18 @@ class ExecutionIRMethod(BaseModel):
     flow_steps: List[Dict[str, Any]] = Field(default_factory=list)
     fallback_policies: List[str] = Field(default_factory=list)
     bridge_tags: List[str] = Field(default_factory=list)
+    # Runtime V2: page and service methods live in separate namespaces, page
+    # methods belong to exactly one route, and each method records which
+    # executor may run it.  Defaults keep pre-v2 snapshots readable.
+    namespace: str = MethodNamespace.SERVICE.value
+    route: str = ""
+    execution_mode: str = ExecutionMode.LEGACY.value
+    structured_ir: Optional[Dict[str, Any]] = None
+    unsupported_reasons: List[Dict[str, Any]] = Field(default_factory=list)
+    # Root names the method reads through `self.<name>` (excluding runtime
+    # attributes).  A page -> service call only seeds these roots instead of
+    # copying the whole page state per nested call.
+    page_state_reads: List[str] = Field(default_factory=list)
 
 
 class TriggerRuleManifest(BaseModel):

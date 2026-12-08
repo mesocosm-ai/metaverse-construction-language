@@ -155,6 +155,7 @@ class PageArtifactCompiler:
         contract_version: str,
         profile_name: str = "strict",
         source_path: Optional[str] = None,
+        runtime_mode: str = "legacy",
     ) -> PageArtifact:
         normalized_route, _ = split_route(route)
         source_hash = hash_source(source)
@@ -178,6 +179,7 @@ class PageArtifactCompiler:
                 profile_name=profile_name,
                 target="browser",
                 page_namespace=namespace,
+                runtime_mode=runtime_mode,
             )
         )
         diagnostics = _dump_diagnostics(snapshot.diagnostics)

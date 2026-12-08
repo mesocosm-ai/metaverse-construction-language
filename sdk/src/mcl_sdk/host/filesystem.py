@@ -48,6 +48,9 @@ class SpaceManifest:
     name: str = ""
     description: str = ""
     body: str = ""
+    # Runtime V2 rollout switch: ``strict`` | ``compat`` | ``legacy``.
+    # Empty means "whatever the host default is".
+    runtime: str = ""
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,7 @@ def parse_space_md(content: str) -> SpaceManifest:
         name=values.get("name", ""),
         description=values.get("description", ""),
         body=body,
+        runtime=values.get("runtime", "") or values.get("runtime_mode", ""),
     )
 
 

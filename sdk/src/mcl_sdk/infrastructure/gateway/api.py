@@ -22,6 +22,9 @@ class UnifiedCompileRequest(BaseModel):
     language_type: LanguageType
     contract_version: str
     profile_name: str
+    # ``legacy`` keeps the pre-v2 compile output; ``compat``/``strict`` also
+    # project methods into the structured execution IR.
+    runtime_mode: str = "legacy"
 
 class UnifiedCompileResponse(BaseModel):
     request_id: str
@@ -125,7 +128,8 @@ class GatewayService:
             language_type=req.language_type,
             contract_version=req.contract_version,
             profile_name=req.profile_name,
-            target="default"
+            target="default",
+            runtime_mode=req.runtime_mode,
         )
         
         snapshot = self.orchestrator.compile(internal_req)

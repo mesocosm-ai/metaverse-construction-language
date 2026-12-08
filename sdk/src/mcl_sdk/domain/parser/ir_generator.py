@@ -7,11 +7,14 @@ from ..contract.diagnostics import DiagnosticItem, DiagnosticSeverity, Diagnosti
 from ..contract.schema import (
     ASTNode,
     ExecutionIRMethod,
+    ExecutionMode,
     IRNode,
     LanguageType,
+    MethodNamespace,
     PollManifest,
     PollOverlapPolicy,
     PollStopCondition,
+    RuntimeMode,
     ScheduleConcurrencyPolicy,
     ScheduleExecutionTargetType,
     ScheduleManifest,
@@ -20,15 +23,19 @@ from ..contract.schema import (
     ScheduleSourceType,
     ScheduleStatus,
     SemanticTag,
+    SourceRange,
     TriggerRuleManifest,
     TriggerRuleType,
 )
+from ..contract.layout import layout_to_styles
 from ..contract.skill import analyze_skill_flow, is_reserved_skill_method_name
+from .flow_ir import compile_flow
 
 class IRProjector:
-    def __init__(self, language_type: LanguageType, compatibility_profile=None):
+    def __init__(self, language_type: LanguageType, compatibility_profile=None, runtime_mode: object = RuntimeMode.LEGACY):
         self.language_type = language_type
         self.compatibility_profile = compatibility_profile
+        self.runtime_mode = RuntimeMode.parse(runtime_mode, default=RuntimeMode.LEGACY)
         
     def project_render_ir(self, ast_node: ASTNode) -> IRNode:
         if self.language_type != LanguageType.MCL:
@@ -55,15 +62,27 @@ class IRProjector:
             node_type = "text"
             tags.append(SemanticTag.TEXT)
             
+        attributes = dict(ast_node.properties.get("attributes", {}) or {})
+        layout = attributes.pop("layout", None)
         ir_node = IRNode(
             node_id=ast_node.node_id,
             node_type=node_type,
             component_name=ast_node.properties.get("componentName"),
             render_role=ast_node.properties.get("renderRole"),
             semantic_tags=tags,
-            attributes=ast_node.properties.get("attributes", {}),
+            attributes=attributes,
             events=ast_node.properties.get("events", {})
         )
+        if layout is not None:
+            # Structured component layout becomes inline styles; it never
+            # reaches the DOM as an attribute.
+            layout_styles, unknown_layout = layout_to_styles(layout)
+            ir_node.styles = {**dict(ir_node.styles or {}), **layout_styles}
+            if unknown_layout:
+                ir_node.extensions = {
+                    **dict(ir_node.extensions or {}),
+                    "unknown_layout_keys": list(unknown_layout),
+                }
         
         # Keep id, class
         if "id" in ast_node.properties:
@@ -130,7 +149,8 @@ class IRProjector:
                 return_contract={},
                 flow_steps=[],
                 fallback_policies=[],
-                bridge_tags=[]
+                bridge_tags=[],
+                namespace=MethodNamespace.SERVICE.value,
             )
             
             # Since script_parser currently handles basic flowCode extraction
@@ -153,10 +173,50 @@ class IRProjector:
                 method.flow_steps.append({"type": "raw_code", "code": analysis.normalized_code})
                 method.bridge_tags = analysis.bridge_tags
                 diagnostics.extend(self._to_diagnostics(analysis.diagnostics))
+                self._apply_execution_mode(method, analysis.normalized_code, diagnostics)
 
             methods.append(method)
 
         return methods, diagnostics
+
+    def _apply_execution_mode(
+        self,
+        method: ExecutionIRMethod,
+        normalized_code: str,
+        diagnostics: List[DiagnosticItem],
+    ) -> None:
+        """Compile the flow IR and record which executor may run this method.
+
+        ``legacy`` keeps the historical compile output untouched (no new
+        diagnostics).  ``compat`` fills the structured IR where possible and
+        reports every gap as information; ``strict`` reports the same gaps as
+        errors and marks the method unsupported so the runtime refuses it
+        instead of silently falling back to ``exec``.
+        """
+        if self.runtime_mode == RuntimeMode.LEGACY:
+            method.execution_mode = ExecutionMode.LEGACY.value
+            return
+        flow = compile_flow(normalized_code, inputs=method.input_contract)
+        if flow.supported:
+            method.execution_mode = ExecutionMode.STRUCTURED.value
+            method.structured_ir = flow.ir
+            return
+        method.unsupported_reasons = list(flow.reasons)
+        if self.runtime_mode == RuntimeMode.STRICT:
+            method.execution_mode = ExecutionMode.UNSUPPORTED.value
+            severity = DiagnosticSeverity.ERROR
+        else:
+            method.execution_mode = ExecutionMode.LEGACY.value
+            severity = DiagnosticSeverity.INFORMATION
+        for reason in flow.reasons:
+            diagnostics.append(
+                self._diag(
+                    str(reason.get("code") or "MCS-FLOW-001"),
+                    severity,
+                    f"{method.method_name}: {reason.get('message')}",
+                    line=int(reason.get("line") or 0),
+                )
+            )
 
     def project_schedule_manifests(self, ast_node: ASTNode) -> List[ScheduleManifest]:
         if self.language_type != LanguageType.MCS:
@@ -340,12 +400,19 @@ class IRProjector:
         code: str,
         severity: DiagnosticSeverity,
         message: str,
+        line: int = 1,
     ) -> DiagnosticItem:
+        start = max(1, int(line or 1))
         return DiagnosticItem(
             diagnostic_id=uuid.uuid4().hex,
             code=code,
             severity=severity,
             message=message,
             stage=DiagnosticStage.COMPILATION,
-            source_range={"start_line": 1, "start_col": 0, "end_line": 1, "end_col": 0},
+            source_range=SourceRange(
+                start_line=start,
+                start_col=0,
+                end_line=start,
+                end_col=0,
+            ),
         )

@@ -5,8 +5,10 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import textwrap
+import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -16,7 +18,12 @@ from typing import Callable, Dict, Any, Iterable, List, Optional, Set
 from mcl_sdk.model import BaseModel, Field
 from ...domain.contract.fallback import FallbackAction, FallbackStage, FallbackCategory, FallbackImpactScope
 from ...domain.contract.error import ServiceErrorObject, ErrorCategory
-from ...domain.contract.schema import ExecutionIRMethod
+from ...domain.contract.schema import (
+    ExecutionIRMethod,
+    ExecutionMode,
+    MethodNamespace,
+    RuntimeMode,
+)
 from ...domain.contract.data import (
     DataQueryError,
     DataRecordChange,
@@ -24,6 +31,7 @@ from ...domain.contract.data import (
 )
 from ...domain.contract.pages import PageRouteError, normalize_route, resolve_navigation_target
 from .datastore import DataStorePort, DbFacade
+from .interpreter import Bindings, ExecutionBudget, FlowInterpreter, InterpretationError
 from ...domain.contract.skill import (
     AgentSessionInvocationPayload,
     McpInvocationPayload,
@@ -36,13 +44,95 @@ from ...infrastructure.repository.snapshot_repo import SnapshotRepository
 
 logger = logging.getLogger(__name__)
 
+
+def _normalize_route_or_entry(route: object) -> str:
+    try:
+        return normalize_route(str(route or "/"))
+    except PageRouteError:
+        return "/"
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+class _ServiceBridge:
+    """``mcs`` object for the structured interpreter.
+
+    Builtin bridges (``execute_skill``/``call_mcp``/``trigger_agent_session``/
+    ``get_view_component``) resolve to the sandbox callables; every other name
+    is a service-namespace method call.
+    """
+
+    _BUILTINS = frozenset({"execute_skill", "call_mcp", "trigger_agent_session", "get_view_component"})
+
+    def __init__(self, call_service: Callable[..., Any], sandbox: Any) -> None:
+        self._call_service = call_service
+        self._sandbox = sandbox
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name in {"_call_service", "_sandbox", "_BUILTINS"}:
+            raise AttributeError(name)
+        if name in self._BUILTINS:
+            return getattr(self._sandbox, name)
+
+        def invoke(*args: Any, **kwargs: Any) -> Any:
+            return self._call_service(name, *args, **kwargs)
+
+        return invoke
+
+
+def _capability_modules() -> Dict[str, Any]:
+    """Read-only standard-library capability namespaces for the interpreter."""
+
+    import datetime as datetime_module
+    import json as json_module
+    import math as math_module
+    import re as re_module
+    import uuid as uuid_module
+
+    return {
+        "uuid": uuid_module,
+        "json": json_module,
+        "datetime": datetime_module,
+        "math": math_module,
+        "re": re_module,
+    }
+
+
+class MethodLookupError(RuntimeError):
+    """Resolution failure that carries a stable contract error code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
 _MISSING = object()
 
 
 class _SpaceDataOutcome:
     """What one method invocation did to ``self.data`` and ``db``."""
 
-    __slots__ = ("state", "result", "data", "changed", "removed", "record_changes", "touched_collections")
+    __slots__ = (
+        "state",
+        "result",
+        "data",
+        "changed",
+        "removed",
+        "record_changes",
+        "touched_collections",
+        "state_patch",
+        "state_removed",
+        "execution_mode",
+        "legacy_reason",
+        "namespace",
+        "route",
+        "timings",
+    )
 
     def __init__(
         self,
@@ -53,6 +143,13 @@ class _SpaceDataOutcome:
         removed: List[str],
         record_changes: List[DataRecordChange],
         touched_collections: List[str],
+        state_patch: Optional[Dict[str, Any]] = None,
+        state_removed: Optional[List[str]] = None,
+        execution_mode: str = ExecutionMode.LEGACY.value,
+        legacy_reason: str = "",
+        namespace: str = MethodNamespace.SERVICE.value,
+        route: str = "",
+        timings: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.state = state
         self.result = result
@@ -61,6 +158,13 @@ class _SpaceDataOutcome:
         self.removed = removed
         self.record_changes = record_changes
         self.touched_collections = touched_collections
+        self.state_patch = dict(state_patch or {})
+        self.state_removed = list(state_removed or [])
+        self.execution_mode = execution_mode
+        self.legacy_reason = legacy_reason
+        self.namespace = namespace
+        self.route = route
+        self.timings = dict(timings or {})
 
     @property
     def is_dirty(self) -> bool:
@@ -108,6 +212,18 @@ class ExecuteResponse(BaseModel):
     is_success: bool
     return_data: Optional[Dict[str, Any]] = None
     method_return_data: Optional[Any] = None
+    # Runtime V2: page-state delta computed from the touched roots.  ``return_data``
+    # stays the full projection for the legacy wire contract and ``get_state``.
+    state_patch: Dict[str, Any] = Field(default_factory=dict)
+    state_removed_keys: List[str] = Field(default_factory=list)
+    state_version: int = 0
+    stale: bool = False
+    # Which executor/namespace/route served this call (audit trail for compat).
+    namespace: str = "service"
+    route: str = "/"
+    execution_mode: str = "legacy"
+    legacy_reason: str = ""
+    timings: Dict[str, Any] = Field(default_factory=dict)
     # Full document. Only populated when the caller asks for it (bootstrap,
     # explicit refresh); the per-invoke path uses ``space_data_patch`` instead.
     space_data: Optional[Dict[str, Any]] = None
@@ -292,30 +408,64 @@ class _SpaceDataProxy(dict):
     def overlay_keys(self) -> Optional[List[str]]:
         if self._overlay_keys is None:
             return None
-        return [str(key) for key in self._overlay_keys]
+        return sorted(str(key) for key in self._overlay_keys)
 
     def adopt(self, next_data: Optional[Dict[str, Any]]) -> None:
         """Replace the document as a new baseline without counting it as an edit."""
-        self.replace(next_data)
+        self._set_document(copy.deepcopy(dict(next_data or {})))
 
-    def replace(self, next_data: Optional[Dict[str, Any]]) -> None:
-        clean_data = copy.deepcopy(dict(next_data or {}))
-        before = dict(dict.items(self))
+    def _set_document(self, clean_data: Dict[str, Any]) -> None:
+        """Install a document and reset tracking; callers decide what is dirty."""
         super().clear()
         super().update(clean_data)
         self._root_keys = {str(key) for key in dict.keys(self)}
         self._snapshots = {}
         self._explicit_dirty = set()
+
+    def _original_root(self, name: str) -> Any:
+        """The pristine value of one root before this invoke, or ``_MISSING``.
+
+        The baseline lives in ``_snapshots`` once method code has read or
+        written the root.  For roots never touched by this method the live
+        entry is still pristine, so it can be used directly; unloaded roots go
+        through ``root_loader`` only when the replacement document includes
+        them.
+        """
+        if name in self._snapshots:
+            snapshot = self._snapshots[name]
+            return _MISSING if snapshot is _MISSING else copy.deepcopy(snapshot)
+        if dict.__contains__(self, name):
+            return copy.deepcopy(dict.__getitem__(self, name))
+        if self._root_loader is not None:
+            return copy.deepcopy(self._root_loader(name))
+        return _MISSING
+
+    def replace(self, next_data: Optional[Dict[str, Any]]) -> None:
+        """Replace the whole document and report the net change per root.
+
+        ``self.data = {...}`` means "this is the new document": roots missing
+        from ``next_data`` are removed.  The diff must use the pristine
+        baseline, not the current live value, otherwise
+        ``d = self.data; d["a"] = 3; self.data = d`` erases its own change.
+        Removed roots are reported by key without loading their values.
+        """
+        clean_data = copy.deepcopy(dict(next_data or {}))
+        next_names = {str(key) for key in clean_data}
+        previous_names = set(self._root_keys)
+        originals = {
+            name: self._original_root(name)
+            for name in previous_names & next_names
+        }
+        self._set_document(clean_data)
         for key, value in clean_data.items():
-            if key not in before:
-                self._snapshots[key] = _MISSING
-                self._explicit_dirty.add(key)
-            elif before[key] != value:
-                self._snapshots[key] = before[key]
-                self._explicit_dirty.add(key)
-        for key in set(before) - set(clean_data):
-            self._snapshots[key] = before[key]
-            self._explicit_dirty.add(key)
+            name = str(key)
+            original = originals.get(name, _MISSING)
+            if original is _MISSING or original != value:
+                self._snapshots[name] = original
+                self._explicit_dirty.add(name)
+        for name in previous_names - next_names:
+            self._snapshots[name] = _MISSING
+            self._explicit_dirty.add(name)
         if self._overlay_keys is not None:
             self._overlay_keys.update(self._explicit_dirty)
 
@@ -342,9 +492,14 @@ class _SpaceDataProxy(dict):
         super().__delitem__(key)
 
     def clear(self) -> None:
-        for key in list(dict.keys(self)):
-            self._touch(key)
+        # Lazy roots are not in the dict, but clearing the document removes
+        # them too; mark every known root so the removal reaches the patch.
+        names = set(self._root_keys) | {str(key) for key in dict.keys(self)}
+        for name in names:
+            self._touch(name)
+            self._snapshots.setdefault(name, _MISSING)
         super().clear()
+        self._root_keys = set()
 
     def pop(self, key: Any, default: Any = None) -> Any:
         self._ensure_root_loaded(key)
@@ -546,6 +701,8 @@ class _SandboxState:
         "_space_keys",
         "_client_actions",
         "_route",
+        "_touched_roots",
+        "_removed_roots",
     }
 
     def __init__(
@@ -567,6 +724,8 @@ class _SandboxState:
             self.__dict__["_space_keys"] = set((space_data or {}).keys())
         self.__dict__["_client_actions"] = client_actions if client_actions is not None else []
         self.__dict__["_route"] = dict(route or {"path": "/", "query": {}})
+        self.__dict__["_touched_roots"] = set()
+        self.__dict__["_removed_roots"] = set()
         self.replace_state(state)
         if data_proxy is not None:
             self.__dict__["data"] = data_proxy
@@ -620,28 +779,62 @@ class _SandboxState:
                 json.dumps(value, ensure_ascii=False, allow_nan=False)
             callback(key, copy.deepcopy(value), deleted)
 
+    def _on_change(self, key: str, deleted: bool = False) -> None:
+        """Record a page-state root as touched and forward interim streaming."""
+        touched = self.__dict__["_touched_roots"]
+        touched.add(key)
+        if deleted:
+            self.__dict__["_removed_roots"].add(key)
+        self._emit(key, deleted)
+
+    def touched_roots(self) -> List[str]:
+        return sorted(self.__dict__["_touched_roots"])
+
+    def state_diff(
+        self,
+        baseline: Optional[Dict[str, Any]],
+        previous_space_keys: set,
+    ) -> tuple[Dict[str, Any], List[str], Dict[str, Any]]:
+        """Return ``(full_state, changed_roots, removed_roots)`` for this call.
+
+        Only roots this sandbox actually observed changing are compared with the
+        pre-invoke baseline, so an unchanged large root is never serialized
+        twice.
+        """
+        final = self.export_state(previous_space_keys)
+        base = baseline if isinstance(baseline, dict) else {}
+        changed: Dict[str, Any] = {}
+        for key in self.__dict__["_touched_roots"]:
+            if key not in final:
+                continue
+            before = base.get(key, _MISSING)
+            value = final[key]
+            if before is _MISSING or before != value:
+                changed[key] = value
+        removed = [key for key in self.__dict__["_removed_roots"] if key not in final]
+        return final, changed, removed
+
     def replace_state(self, state: Dict[str, Any]) -> None:
         for key in list(self.__dict__):
             if key not in self._reserved:
                 self.__dict__.pop(key, None)
         for key, value in state.items():
             if key not in self._reserved:
-                self.__dict__[key] = (_observe_value(value, lambda root=key: self._emit(root))
-                                      if self.__dict__["_state_callback"] else value)
+                # Observation is always on: the runtime needs to know which
+                # roots changed even when the caller does not stream interim
+                # state.
+                self.__dict__[key] = _observe_value(value, lambda root=key: self._on_change(root))
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name != "data":
             if name in self._reserved or callable(value):
                 self.__dict__[name] = value
                 return
-            if not self.__dict__["_state_callback"]:
-                self.__dict__[name] = value
-                return
-            next_value = _observe_value(value, lambda root=name: self._emit(root))
+            next_value = _observe_value(value, lambda root=name: self._on_change(root))
             if name in self.__dict__ and _plain_state_value(self.__dict__[name]) == _plain_state_value(next_value):
                 return
             self.__dict__[name] = next_value
-            self._emit(name)
+            self._on_change(name)
             return
         if value is None:
             value = {}
@@ -655,7 +848,7 @@ class _SandboxState:
         if name not in self.__dict__:
             raise AttributeError(name)
         del self.__dict__[name]
-        self._emit(name, deleted=True)
+        self._on_change(name, deleted=True)
 
     def export_state(self, previous_space_keys: set[str]) -> Dict[str, Any]:
         excluded = self._reserved
@@ -834,12 +1027,15 @@ class MCSExecutionRuntime:
         self.fallback_manager = fallback_manager
         self.snapshot_repo = snapshot_repo
         self.memory_state = {}
+        # Per-snapshot page-state revision; bumped only when a patch commits.
+        self._state_versions: Dict[str, int] = {}
         self.skill_executor = skill_executor or self._unsupported_skill_executor
         self.mcp_executor = mcp_executor or self._unsupported_mcp_executor
         self.agent_session_executor = agent_session_executor or self._unsupported_agent_session_executor
         # 缓存区：所有读写均在 self._lock 内完成（RLock 可重入，嵌套 call_mcs 安全）
         self._lock = RLock()
         self._method_index_cache: Dict[str, Dict[str, Any]] = {}
+        self._namespace_methods_cache: Dict[tuple, Dict[str, Any]] = {}
         self._compile_cache: "OrderedDict[str, Any]" = OrderedDict()
         self._compile_cache_max = 256
         self._view_registry_cache: "OrderedDict[tuple, Dict[str, _ViewComponentHandle]]" = OrderedDict()
@@ -872,8 +1068,12 @@ class MCSExecutionRuntime:
             default=str,
         )
 
-    def _get_method_index(self, snapshot: Any) -> Dict[str, Any]:
-        """per-snapshot 方法索引：{方法名: IR方法}，替代 _find_method_ir 的线性扫描。"""
+    def _get_method_index(self, snapshot: Any) -> Dict[tuple, Any]:
+        """per-snapshot 方法索引：(namespace, route, 方法名) -> IR 方法。
+
+        Runtime V2 keeps page and service methods in separate namespaces; the
+        same bare name may exist in both without one shadowing the other.
+        """
         if not snapshot or not snapshot.executable_artifacts:
             return {}
         snapshot_id = self._snapshot_id(snapshot)
@@ -883,25 +1083,99 @@ class MCSExecutionRuntime:
                 if cached is not None:
                     self._cache_stats["method_index_hits"] += 1
                     return cached
-        index: Dict[str, Any] = {}
+        index: Dict[tuple, Any] = {}
         for item in (snapshot.executable_artifacts or {}).get("methods", []) or []:
-            method_name = str(
-                item.method_name if hasattr(item, "method_name") else item.get("method_name") or ""
-            ).strip()
-            if method_name:
-                index[method_name] = item
+            if hasattr(item, "method_name"):
+                method_name = str(item.method_name or "").strip()
+                namespace = str(getattr(item, "namespace", "") or MethodNamespace.SERVICE.value)
+                route = str(getattr(item, "route", "") or "")
+            else:
+                method_name = str((item or {}).get("method_name") or "").strip()
+                namespace = str((item or {}).get("namespace") or MethodNamespace.SERVICE.value)
+                route = str((item or {}).get("route") or "")
+            if not method_name:
+                continue
+            if namespace == MethodNamespace.PAGE.value:
+                normalized_route = _normalize_route_or_entry(route)
+                index[(namespace, normalized_route, method_name)] = item
+                # Keep the page method reachable for callers that do not pass a
+                # route yet (page artifact inspection, old snapshots).
+                index.setdefault((namespace, "", method_name), item)
+            else:
+                index[(namespace, "", method_name)] = item
         if snapshot_id:
             with self._lock:
                 self._method_index_cache[snapshot_id] = index
         return index
 
-    def _find_method_ir(self, snapshot, method_name: str) -> Optional[ExecutionIRMethod]:
+    def _find_method_ir(
+        self,
+        snapshot,
+        method_name: str,
+        namespace: str = MethodNamespace.SERVICE.value,
+        route: str = "",
+    ) -> Optional[ExecutionIRMethod]:
         if not snapshot or not snapshot.executable_artifacts:
             return None
         index = self._get_method_index(snapshot)
         if not index:
             return None
-        return index.get(str(method_name or "").strip())
+        name = str(method_name or "").strip()
+        if namespace == MethodNamespace.PAGE.value:
+            normalized_route = _normalize_route_or_entry(route)
+            found = index.get((namespace, normalized_route, name))
+            if found is None:
+                found = index.get((namespace, "", name))
+            return found
+        return index.get((MethodNamespace.SERVICE.value, "", name))
+
+    def _namespace_methods(
+        self,
+        snapshot,
+        namespace: str = MethodNamespace.SERVICE.value,
+        route: str = "",
+    ) -> Dict[str, Any]:
+        """All callable names in one namespace (for nested `self.x` dispatch)."""
+        index = self._get_method_index(snapshot)
+        normalized_route = _normalize_route_or_entry(route)
+        cache_key = (self._snapshot_id(snapshot), namespace, normalized_route)
+        with self._lock:
+            cached = self._namespace_methods_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result: Dict[str, Any] = {}
+        if namespace == MethodNamespace.PAGE.value:
+            normalized_route = _normalize_route_or_entry(route)
+            for (item_namespace, item_route, name), item in index.items():
+                if item_namespace != namespace:
+                    continue
+                if item_route in ("", normalized_route):
+                    result.setdefault(name, item)
+            with self._lock:
+                self._namespace_methods_cache[cache_key] = result
+            return result
+        for (item_namespace, _item_route, name), item in index.items():
+            if item_namespace == MethodNamespace.SERVICE.value:
+                result[name] = item
+        with self._lock:
+            self._namespace_methods_cache[cache_key] = result
+        return result
+
+    def _method_exists_in_other_namespace(
+        self,
+        snapshot,
+        method_name: str,
+        namespace: str,
+        route: str,
+    ) -> Optional[str]:
+        other = (
+            MethodNamespace.SERVICE.value
+            if namespace == MethodNamespace.PAGE.value
+            else MethodNamespace.PAGE.value
+        )
+        if self._find_method_ir(snapshot, method_name, other, route) is not None:
+            return other
+        return None
 
     def _get_compiled_method(self, wrapped_code: str) -> Any:
         """编译缓存：sha1(重写后代码) 为键的有界 LRU，避免高频/嵌套调用重复 exec 编译。"""
@@ -968,6 +1242,8 @@ class MCSExecutionRuntime:
         root_keys: Optional[Iterable[Any]] = None,
         root_loader: Optional[Callable[[str], Any]] = None,
         route: Optional[Dict[str, Any]] = None,
+        namespace: str = MethodNamespace.SERVICE.value,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> ExecuteResponse:
         trace_id = uuid.uuid4().hex
         fallback_actions = []
@@ -977,28 +1253,32 @@ class MCSExecutionRuntime:
         runtime_execution_context.setdefault("_touched_collections", set())
         if data_store is not None:
             runtime_execution_context["data_store"] = data_store
-        if route is not None:
-            runtime_execution_context["route"] = dict(route)
+        route_payload = dict(route or {"path": "/", "query": {}})
+        page_route = _normalize_route_or_entry(route_payload.get("path") or "/")
+        runtime_execution_context["route"] = route_payload
 
         if method_name == "get_state":
             with self._lock:
                 return ExecuteResponse(
                     is_success=True,
                     return_data=dict(self.memory_state.get(snapshot_id, {})),
+                    namespace=namespace,
+                    route=page_route,
                 )
-            
+
         # Get snapshot
         snapshot = self.snapshot_repo.get(snapshot_id)
         if not snapshot:
             snapshot = self.snapshot_repo.get_latest_success()
-            
-        if not snapshot or not snapshot.executable_artifacts:
-            # Fallback to local python evaluation based on state if it's the calculator demo logic
-            # This is a hack for the demo to run dynamically constructed flowCode
-            pass
 
-        state = dict(state_seed) if state_seed is not None else self.memory_state.get(snapshot_id, {})
+        state = dict(state_seed) if state_seed is not None else dict(self.memory_state.get(snapshot_id, {}))
         current_space_data = dict(space_data or {})
+        budget = ExecutionBudget(
+            max_steps=_env_int("MCL_EXEC_MAX_STEPS", 200_000),
+            max_depth=_env_int("MCL_EXEC_MAX_DEPTH", 32),
+            deadline_ms=_env_int("MCL_EXEC_TIMEOUT_MS", 30_000),
+            cancel_event=runtime_execution_context.get("cancel_event"),
+        )
 
         try:
             outcome = self._invoke_method(
@@ -1013,25 +1293,35 @@ class MCSExecutionRuntime:
                 full_space_data=full_space_data,
                 root_keys=root_keys,
                 root_loader=root_loader,
+                namespace=namespace,
+                page_route=page_route,
+                budget=budget,
             )
-            if state_seed is None:
-                with self._lock:
-                    self.memory_state[snapshot_id] = outcome.state
+        except MethodLookupError as e:
+            category = (
+                ErrorCategory.CONTRACT_ERROR
+                if str(e.code).startswith(("METHOD_", "PAGE_", "CONTRACT_", "SNAPSHOT_"))
+                else ErrorCategory.RUNTIME_ERROR
+            )
             return ExecuteResponse(
-                is_success=True,
-                return_data=outcome.state,
-                method_return_data=outcome.result,
-                space_data=outcome.data,
-                space_data_patch=dict(outcome.changed),
-                removed_roots=list(outcome.removed),
-                record_changes=[change.model_dump() for change in outcome.record_changes],
-                touched_collections=list(outcome.touched_collections),
-                is_data_dirty=outcome.is_dirty,
-                client_actions=list(runtime_execution_context["_client_actions"]),
+                is_success=False,
+                structured_error=ServiceErrorObject(
+                    error_code=e.code,
+                    error_category=category,
+                    error_message=e.message,
+                    is_retryable=False,
+                    suggested_action=(
+                        "Use mcs.<name> for a service method and self.<name> for a page method"
+                        if e.code == "METHOD_NAMESPACE_MISMATCH"
+                        else "Check the method name, route and runtime mode"
+                    ),
+                    request_trace_id=trace_id,
+                ),
+                namespace=namespace,
+                route=page_route,
             )
         except (DataStoreError, DataQueryError) as e:
             error_code = getattr(e, "code", "DATA_STORE_ERROR")
-            details = getattr(e, "details", {}) or {}
             return ExecuteResponse(
                 is_success=False,
                 structured_error=ServiceErrorObject(
@@ -1045,27 +1335,85 @@ class MCSExecutionRuntime:
                 client_actions=list(runtime_execution_context["_client_actions"]),
                 record_changes=[change.model_dump() for change in runtime_execution_context["_record_changes"]],
                 touched_collections=sorted(runtime_execution_context["_touched_collections"]),
+                namespace=namespace,
+                route=page_route,
+            )
+        except InterpretationError as e:
+            return ExecuteResponse(
+                is_success=False,
+                structured_error=ServiceErrorObject(
+                    error_code=e.code,
+                    error_category=ErrorCategory.RUNTIME_ERROR,
+                    error_message=e.message,
+                    is_retryable=e.code in {"EXECUTION_TIMEOUT"},
+                    suggested_action="Check the method body and the runtime budget",
+                    request_trace_id=trace_id,
+                ),
+                namespace=namespace,
+                route=page_route,
             )
         except RuntimeError as e:
-            error_code = "METHOD_NOT_FOUND" if str(e) == "Method not found" else "EXEC-001"
+            error_code = str(getattr(e, "code", "") or ("METHOD_NOT_FOUND" if str(e) == "Method not found" else "EXEC-001"))
             error_category = ErrorCategory.CONTRACT_ERROR if error_code == "METHOD_NOT_FOUND" else ErrorCategory.RUNTIME_ERROR
             return ExecuteResponse(
                 is_success=False,
                 structured_error=ServiceErrorObject(
                     error_code=error_code,
                     error_category=error_category,
-                    error_message=str(e),
+                    error_message=str(getattr(e, "message", "") or str(e)),
                     is_retryable=False,
                     suggested_action="Check the target method and retry",
                     request_trace_id=trace_id,
                 ),
+                namespace=namespace,
+                route=page_route,
             )
         except Exception as e:
             logger.warning("Space method execution failed: %s", e)
             error_obj = self.fallback_manager.create_service_error_fallback(trace_id, str(e))
-            return ExecuteResponse(is_success=False, structured_error=error_obj)
+            return ExecuteResponse(is_success=False, structured_error=error_obj, namespace=namespace, route=page_route)
 
-        return ExecuteResponse(is_success=True, return_data=state, fallback_actions=fallback_actions)
+        # Commit the page state only when this invocation still belongs to the
+        # live generation of the route.  A superseded (late) response must not
+        # overwrite the state a newer page reset installed.
+        stale = False
+        commit = state_seed is None
+        if commit and is_current is not None:
+            try:
+                commit = bool(is_current())
+            except Exception:  # pragma: no cover - defensive
+                commit = True
+            stale = not commit
+        state_patch = dict(outcome.state_patch)
+        state_removed = list(outcome.state_removed)
+        if commit:
+            with self._lock:
+                self.memory_state[snapshot_id] = outcome.state
+                if state_patch or state_removed:
+                    self._state_versions[snapshot_id] = self._state_versions.get(snapshot_id, 0) + 1
+        state_version = self._state_versions.get(snapshot_id, 0)
+        return ExecuteResponse(
+            is_success=True,
+            return_data=outcome.state,
+            method_return_data=outcome.result,
+            state_patch=state_patch,
+            state_removed_keys=state_removed,
+            state_version=state_version,
+            stale=stale,
+            space_data=outcome.data,
+            space_data_patch=dict(outcome.changed),
+            removed_roots=list(outcome.removed),
+            record_changes=[change.model_dump() for change in outcome.record_changes],
+            touched_collections=list(outcome.touched_collections),
+            is_data_dirty=outcome.is_dirty,
+            client_actions=list(runtime_execution_context["_client_actions"]),
+            namespace=outcome.namespace,
+            route=outcome.route or page_route,
+            execution_mode=outcome.execution_mode,
+            legacy_reason=outcome.legacy_reason,
+            timings=dict(outcome.timings or {}),
+            fallback_actions=fallback_actions,
+        )
 
     def _invoke_method(
         self,
@@ -1073,8 +1421,8 @@ class MCSExecutionRuntime:
         snapshot_id: str,
         method_name: str,
         args: Dict[str, Any],
-        state_seed: Dict[str, Any],
-        space_data_seed: Dict[str, Any],
+        state_seed: Optional[Dict[str, Any]],
+        space_data_seed: Optional[Dict[str, Any]],
         execution_context: Dict[str, Any],
         state_callback: Optional[Callable[[str, Any, bool], None]] = None,
         *,
@@ -1082,62 +1430,134 @@ class MCSExecutionRuntime:
         data_proxy: Optional["_SpaceDataProxy"] = None,
         root_keys: Optional[Iterable[Any]] = None,
         root_loader: Optional[Callable[[str], Any]] = None,
+        namespace: str = MethodNamespace.SERVICE.value,
+        page_route: str = "/",
+        shared_state: Optional["_SandboxState"] = None,
+        budget: Optional[ExecutionBudget] = None,
     ) -> _SpaceDataOutcome:
-        method_name, args = self._resolve_method_invocation(snapshot, method_name, args, state_seed)
-        method_ir = self._find_method_ir(snapshot, method_name)
-        if not method_ir or not method_ir.flow_steps:
-            raise RuntimeError("Method not found")
+        budget = budget or ExecutionBudget(cancel_event=execution_context.get("cancel_event"))
+        normalized_route = _normalize_route_or_entry(page_route)
+        method_name, args = self._resolve_method_invocation(
+            snapshot, method_name, args, state_seed or {}, namespace, normalized_route
+        )
+        method_ir = self._find_method_ir(snapshot, method_name, namespace, normalized_route)
+        if method_ir is None:
+            raise self._missing_method_error(snapshot, method_name, namespace, normalized_route)
+        if not method_ir.flow_steps and not method_ir.structured_ir:
+            raise MethodLookupError(
+                "METHOD_NOT_FOUND",
+                f"方法 {method_name} 没有可执行的流程代码",
+            )
+        execution_mode = str(getattr(method_ir, "execution_mode", ExecutionMode.LEGACY.value) or ExecutionMode.LEGACY.value)
+        legacy_reason = ""
+        if execution_mode == ExecutionMode.UNSUPPORTED.value:
+            reasons = "; ".join(str(item.get("message") or "") for item in method_ir.unsupported_reasons or [])
+            raise MethodLookupError(
+                "METHOD_SYNTAX_UNSUPPORTED",
+                f"方法 {method_name} 使用了结构化运行时暂不支持的语法: {reasons or 'unknown'}",
+            )
+        if execution_mode == ExecutionMode.LEGACY.value and method_ir.unsupported_reasons:
+            legacy_reason = "; ".join(str(item.get("message") or "") for item in method_ir.unsupported_reasons)
 
-        method_def_map = self._get_method_index(snapshot)
-        method_names = list(method_def_map.keys())
-        code = self._rewrite_service_calls(method_ir.flow_steps[0]["code"])
-        code = self._rewrite_local_self_method_awaits(code, method_names)
-        wrapped_code = self._wrap_method_code(code)
-        compiled_method = self._get_compiled_method(wrapped_code)
-        overlaid_proxy = data_proxy is not None
-        proxy = data_proxy or _SpaceDataProxy(
-            space_data_seed,
-            root_keys=root_keys,
-            root_loader=root_loader,
-        )
+        shared = shared_state is not None
+        if shared:
+            self_obj = shared_state
+            proxy = self_obj.data
+            record_changes: List[DataRecordChange] = execution_context.setdefault("_record_changes", [])
+            touched_collections = execution_context.setdefault("_touched_collections", set())
+        else:
+            # ``data_proxy`` is a dict subclass: an empty document is falsy, so
+            # it must be checked against None to keep the proxy shared with the
+            # calling frame.
+            proxy = data_proxy if data_proxy is not None else _SpaceDataProxy(
+                space_data_seed or {},
+                root_keys=root_keys,
+                root_loader=root_loader,
+            )
+            record_changes = execution_context.setdefault("_record_changes", [])
+            touched_collections = execution_context.setdefault("_touched_collections", set())
+            db_facade = DbFacade(
+                execution_context.get("data_store"),
+                change_sink=record_changes,
+                touched_collections=touched_collections,
+            )
+            self_obj = _SandboxState(
+                state_seed or {},
+                None,
+                state_callback,
+                data_proxy=proxy,
+                db=db_facade,
+                route=execution_context.get("route"),
+                client_actions=execution_context.get("_client_actions"),
+                space_keys=proxy.keys(),
+            )
         previous_space_keys = set(proxy.keys())
-        record_changes: List[DataRecordChange] = execution_context.setdefault("_record_changes", [])
-        touched_collections = execution_context.setdefault("_touched_collections", set())
-        db_facade = DbFacade(
-            execution_context.get("data_store"),
-            change_sink=record_changes,
-            touched_collections=touched_collections,
-        )
-        self_obj = _SandboxState(
-            state_seed,
-            None,
-            state_callback,
-            data_proxy=proxy,
-            db=db_facade,
-            route=execution_context.get("route"),
-            client_actions=execution_context.get("_client_actions"),
-            space_keys=proxy.keys(),
-        )
+        baseline_state = dict(state_seed or {}) if not shared else {}
+        current_methods = self._namespace_methods(snapshot, namespace, normalized_route)
         request_ctx, request_ctx_payload = self._build_request_context(
             snapshot_id,
             method_name,
             execution_context,
         )
 
-        def call_mcs(service_method_name: str, **service_args):
-            nested = self._invoke_method(
-                snapshot,
-                snapshot_id,
-                service_method_name,
+        def nested_call(
+            target_name: str,
+            positional: tuple,
+            keyword_args: Dict[str, Any],
+            target_namespace: str,
+        ) -> Any:
+            target_ir = self._find_method_ir(snapshot, target_name, target_namespace, normalized_route)
+            if target_ir is None and target_namespace == MethodNamespace.PAGE.value:
+                target_ir = self._find_method_ir(snapshot, target_name, target_namespace, "")
+            if target_ir is None:
+                raise self._missing_method_error(snapshot, target_name, target_namespace, normalized_route)
+            bound_args = self._bind_call_arguments(target_ir, positional, keyword_args)
+            budget.enter_call()
+            try:
+                if target_namespace == MethodNamespace.PAGE.value:
+                    nested = self._invoke_method(
+                        snapshot,
+                        snapshot_id,
+                        target_name,
+                        bound_args,
+                        None,
+                        None,
+                        execution_context,
+                        state_callback,
+                        full_space_data=False,
+                        data_proxy=proxy,
+                        namespace=target_namespace,
+                        page_route=normalized_route,
+                        shared_state=self_obj,
+                        budget=budget,
+                    )
+                else:
+                    nested = self._invoke_method(
+                        snapshot,
+                        snapshot_id,
+                        target_name,
+                        bound_args,
+                        self._page_state_seed(self_obj, target_ir),
+                        None,
+                        execution_context,
+                        state_callback,
+                        full_space_data=False,
+                        data_proxy=proxy,
+                        namespace=target_namespace,
+                        page_route=normalized_route,
+                        budget=budget,
+                    )
+                return nested.result
+            finally:
+                budget.leave_call()
+
+        def call_mcs(service_method_name: str, *service_args: Any, **service_kwargs: Any):
+            return nested_call(
+                str(service_method_name),
                 service_args,
-                self_obj.export_state(set(self_obj.data.keys())),
-                dict(self_obj.data.to_plain_dict()),
-                execution_context,
-                state_callback,
-                full_space_data=True,
+                service_kwargs,
+                MethodNamespace.SERVICE.value,
             )
-            sync_nested_state(nested.state, nested.data or {})
-            return nested.result
 
         def execute_skill(**payload: Any):
             trace_id = uuid.uuid4().hex
@@ -1183,66 +1603,13 @@ class MCSExecutionRuntime:
                     },
                 }
 
-        def sync_nested_state(next_state: Dict[str, Any], next_space_data: Dict[str, Any]) -> None:
-            reserved_attrs = {
-                "data",
-                "call",
-                "execute_skill",
-                "call_mcp",
-                "trigger_agent_session",
-                "get_view_component",
-                *method_names,
-                "_state_callback",
-                "_space_keys",
-            }
-            for attr_name in list(self_obj.__dict__.keys()):
-                if attr_name in reserved_attrs:
-                    continue
-                self_obj.__dict__.pop(attr_name, None)
-            for attr_name, attr_value in next_state.items():
-                if attr_name in reserved_attrs or attr_name == "data":
-                    continue
-                copied_value = copy.deepcopy(attr_value)
-                self_obj.__dict__[attr_name] = (
-                    _observe_value(copied_value, lambda root=attr_name: self_obj._emit(root))
-                    if state_callback else copied_value
-                )
-            self_obj.data.replace(next_space_data)
-
         def invoke_self_method(target_method_name: str, *nested_args: Any, **nested_kwargs: Any):
-            method_meta = method_def_map.get(target_method_name)
-            input_contract = (
-                method_meta.input_contract
-                if hasattr(method_meta, "input_contract")
-                else (method_meta.get("input_contract", {}) if isinstance(method_meta, dict) else {})
+            return nested_call(
+                str(target_method_name),
+                nested_args,
+                nested_kwargs,
+                namespace,
             )
-            input_arg_names = list((input_contract or {}).keys())
-            if len(nested_args) > len(input_arg_names):
-                raise TypeError(
-                    f"MCL script method invocation received too many positional arguments for `{target_method_name}`"
-                )
-            resolved_kwargs = dict(nested_kwargs)
-            for index, arg_value in enumerate(nested_args):
-                arg_name = input_arg_names[index]
-                if arg_name in resolved_kwargs:
-                    raise TypeError(
-                        f"MCL script method invocation got multiple values for argument `{arg_name}`"
-                    )
-                resolved_kwargs[arg_name] = arg_value
-            nested_state_seed = self_obj.export_state(set(self_obj.data.keys()))
-            nested = self._invoke_method(
-                snapshot,
-                snapshot_id,
-                target_method_name,
-                resolved_kwargs,
-                nested_state_seed,
-                dict(self_obj.data.to_plain_dict()),
-                execution_context,
-                state_callback,
-                full_space_data=True,
-            )
-            sync_nested_state(nested.state, nested.data or {})
-            return nested.result
 
         view_registry = self._get_view_registry(snapshot, self_obj, execution_context)
 
@@ -1318,7 +1685,7 @@ class MCSExecutionRuntime:
         self_obj.call_mcp = call_mcp
         self_obj.trigger_agent_session = trigger_agent_session
         self_obj.get_view_component = get_view_component
-        for available_method_name in method_names:
+        for available_method_name in current_methods:
             setattr(
                 self_obj,
                 available_method_name,
@@ -1326,11 +1693,121 @@ class MCSExecutionRuntime:
                     invoke_self_method(__method_name, *nested_args, **nested_kwargs),
             )
 
+        run_started = time.perf_counter()
+        if execution_mode == ExecutionMode.STRUCTURED.value and method_ir.structured_ir:
+            result = self._run_structured(
+                method_ir,
+                args,
+                self_obj,
+                request_ctx,
+                call_mcs,
+                budget,
+            )
+        else:
+            result = self._run_legacy(
+                method_ir,
+                args,
+                self_obj,
+                request_ctx,
+                call_mcs,
+                current_methods,
+            )
+        method_run_ms = round((time.perf_counter() - run_started) * 1000.0, 3)
+
+        is_nested = budget.depth > 0
+        if is_nested and not shared:
+            # Nested service frames only return their method value; their page
+            # state is isolated and never propagated, so the full projection
+            # (which can be large) is not materialised.
+            updated_state: Dict[str, Any] = {}
+        else:
+            updated_state = self_obj.export_state(previous_space_keys)
+        changes = self_obj.data.changes()
+        overlay_keys = self_obj.data.overlay_keys()
+        if overlay_keys is not None and overlay_keys:
+            # Only edits made after the agent turn detached are persisted.
+            allowed = set(overlay_keys)
+            changes = SpaceDataChanges(
+                {key: value for key, value in changes.changed.items() if key in allowed},
+                [key for key in changes.removed if key in allowed],
+            )
+        agent_box = execution_context.get("agent_session_box")
+        if isinstance(agent_box, dict) and overlay_keys is not None:
+            agent_box["overlay_keys"] = overlay_keys
+        if shared or is_nested:
+            state_patch: Dict[str, Any] = {}
+            state_removed: List[str] = []
+        else:
+            _final_state, state_patch, state_removed = self_obj.state_diff(baseline_state, previous_space_keys)
+            for key, value in changes.changed.items():
+                state_patch[key] = value
+            for key in changes.removed:
+                if key not in state_patch and key not in state_removed:
+                    state_removed.append(key)
+            if overlay_keys is not None:
+                allowed = set(overlay_keys)
+                state_patch = {key: value for key, value in state_patch.items() if key in allowed}
+                state_removed = [key for key in state_removed if key in allowed]
+        return _SpaceDataOutcome(
+            state=updated_state,
+            result=result,
+            data=self_obj.data.to_plain_dict() if full_space_data else None,
+            changed=changes.changed,
+            removed=changes.removed,
+            record_changes=list(record_changes),
+            touched_collections=sorted(touched_collections),
+            state_patch=state_patch,
+            state_removed=state_removed,
+            execution_mode=execution_mode,
+            legacy_reason=legacy_reason,
+            namespace=namespace,
+            route=normalized_route,
+            timings={
+                "method_run_ms": method_run_ms,
+                "interpreter_steps": int(getattr(budget, "steps", 0) or 0),
+            },
+        )
+
+    def _run_structured(
+        self,
+        method_ir: ExecutionIRMethod,
+        args: Dict[str, Any],
+        self_obj: "_SandboxState",
+        request_ctx: Any,
+        call_mcs: Callable[..., Any],
+        budget: ExecutionBudget,
+    ) -> Any:
+        bindings = Bindings(
+            globals={
+                "self": self_obj,
+                "db": self_obj.db,
+                "ctx": request_ctx,
+                "mcs": _ServiceBridge(call_mcs, self_obj),
+            },
+            modules=_capability_modules(),
+            run_awaitable=run_awaitable,
+        )
+        interpreter = FlowInterpreter(bindings, budget)
+        inputs = {name: None for name in (method_ir.input_contract or {})}
+        inputs.update(args or {})
+        return interpreter.run(method_ir.structured_ir or {}, inputs)
+
+    def _run_legacy(
+        self,
+        method_ir: ExecutionIRMethod,
+        args: Dict[str, Any],
+        self_obj: "_SandboxState",
+        request_ctx: Any,
+        call_mcs: Callable[..., Any],
+        current_methods: Dict[str, Any],
+    ) -> Any:
+        code = str((method_ir.flow_steps or [{}])[0].get("code") or "pass")
+        code = self._rewrite_service_calls(code)
+        code = self._rewrite_local_self_method_awaits(code, list(current_methods.keys()))
+        wrapped_code = self._wrap_method_code(code)
+        compiled_method = self._get_compiled_method(wrapped_code)
         exec_globals = {
             "__mcs_call__": call_mcs,
-            "__mcs_execute_skill__": execute_skill,
-            "__mcs_call_mcp__": call_mcp,
-            "__mcs_trigger_agent_session__": trigger_agent_session,
             "float": float,
             "int": int,
             "str": str,
@@ -1346,29 +1823,61 @@ class MCSExecutionRuntime:
         exec_globals.update(declared_input_bindings)
         exec_globals.update(args or {})
         exec(compiled_method, exec_globals, exec_globals)
-        result = self._resolve_method_result(exec_globals["__mcl_method__"]())
-        updated_state = self_obj.export_state(previous_space_keys)
-        changes = self_obj.data.changes()
-        overlay_keys = self_obj.data.overlay_keys()
-        if overlay_keys is not None and overlay_keys:
-            # Only edits made after the agent turn detached are persisted.
-            allowed = set(overlay_keys)
-            changes = SpaceDataChanges(
-                {key: value for key, value in changes.changed.items() if key in allowed},
-                [key for key in changes.removed if key in allowed],
+        return self._resolve_method_result(exec_globals["__mcl_method__"]())
+
+    @staticmethod
+    def _bind_call_arguments(
+        method_ir: ExecutionIRMethod,
+        positional: tuple,
+        keyword_args: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        input_contract = getattr(method_ir, "input_contract", None) or {}
+        input_arg_names = list(input_contract.keys())
+        if len(positional) > len(input_arg_names):
+            raise TypeError(
+                f"method invocation received too many positional arguments for `{method_ir.method_name}`"
             )
-        agent_box = execution_context.get("agent_session_box")
-        if isinstance(agent_box, dict) and overlay_keys is not None:
-            agent_box["overlay_keys"] = overlay_keys
-        return _SpaceDataOutcome(
-            state=updated_state,
-            result=result,
-            data=self_obj.data.to_plain_dict() if full_space_data else None,
-            changed=changes.changed,
-            removed=changes.removed,
-            record_changes=list(record_changes),
-            touched_collections=sorted(touched_collections),
-        )
+        resolved = dict(keyword_args or {})
+        for index, arg_value in enumerate(positional):
+            arg_name = input_arg_names[index]
+            if arg_name in resolved:
+                raise TypeError(
+                    f"method invocation got multiple values for argument `{arg_name}`"
+                )
+            resolved[arg_name] = arg_value
+        return resolved
+
+    @staticmethod
+    def _page_state_seed(self_obj: "_SandboxState", method_ir: ExecutionIRMethod) -> Dict[str, Any]:
+        """Only the page-state roots a service method actually reads."""
+        seed: Dict[str, Any] = {}
+        for name in getattr(method_ir, "page_state_reads", None) or []:
+            try:
+                seed[str(name)] = getattr(self_obj, str(name))
+            except AttributeError:
+                continue
+        return seed
+
+    def _missing_method_error(
+        self,
+        snapshot: Any,
+        method_name: str,
+        namespace: str,
+        page_route: str,
+    ) -> MethodLookupError:
+        other = self._method_exists_in_other_namespace(snapshot, method_name, namespace, page_route)
+        if other == MethodNamespace.SERVICE.value:
+            return MethodLookupError(
+                "METHOD_NAMESPACE_MISMATCH",
+                f"`{method_name}` 是服务方法，页面里请用 mcs.{method_name}(...) 调用",
+            )
+        if other == MethodNamespace.PAGE.value:
+            return MethodLookupError(
+                "METHOD_NAMESPACE_MISMATCH",
+                f"`{method_name}` 是页面方法，请用 self.{method_name}(...) 调用",
+            )
+        scope = f"路由 {page_route} 的页面命名空间" if namespace == MethodNamespace.PAGE.value else "服务命名空间"
+        return MethodLookupError("METHOD_NOT_FOUND", f"{scope}里没有方法 `{method_name}`")
 
     def _resolve_method_invocation(
         self,
@@ -1376,9 +1885,11 @@ class MCSExecutionRuntime:
         method_name: str,
         args: Dict[str, Any],
         state_seed: Dict[str, Any],
+        namespace: str = MethodNamespace.SERVICE.value,
+        page_route: str = "/",
     ) -> tuple[str, Dict[str, Any]]:
         raw_method_name = str(method_name or "").strip()
-        if not raw_method_name or self._find_method_ir(snapshot, raw_method_name):
+        if not raw_method_name or self._find_method_ir(snapshot, raw_method_name, namespace, page_route):
             return raw_method_name, args
         normalized_method_name = self._normalize_event_binding_expression(raw_method_name)
         try:
@@ -1391,7 +1902,7 @@ class MCSExecutionRuntime:
         target_method_name = self._resolve_call_target_name(call_node.func)
         if not target_method_name:
             return raw_method_name, args
-        method_ir = self._find_method_ir(snapshot, target_method_name)
+        method_ir = self._find_method_ir(snapshot, target_method_name, namespace, page_route)
         if not method_ir:
             return raw_method_name, args
         input_arg_names = list((method_ir.input_contract or {}).keys())

@@ -1,6 +1,6 @@
 {
   "name": "@mcl/browser-renderer",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCL Browser Rendering SDK",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

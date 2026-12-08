@@ -46,6 +46,7 @@ export interface RendererAdapter {
   mount(container: HTMLElement, virtualTree: any): void;
   update(virtualTree: any, patches?: RenderPatch[]): void;
   unmount(): void;
+  setEventDispatch?(mode: "nearest" | "bubble"): void;
 }
 
 export class DOMRendererAdapter implements RendererAdapter {
@@ -57,6 +58,14 @@ export class DOMRendererAdapter implements RendererAdapter {
   private registeredListeners = new Map<HTMLElement, Map<string, EventListener>>();
   // 实例键 -> 元素索引：增量补丁定位目标时避免每次 querySelector 全树扫描
   private instanceIndex = new Map<string, HTMLElement>();
+  // Runtime V2 event dispatch: `nearest` runs only the closest bound element
+  // (declared with `bubble: true` to opt back into bubbling); `bubble` is the
+  // pre-v2 behaviour where every ancestor handler also fires.
+  private eventDispatch: "nearest" | "bubble" = "bubble";
+
+  public setEventDispatch(mode: "nearest" | "bubble"): void {
+    this.eventDispatch = mode === "nearest" ? "nearest" : "bubble";
+  }
 
   public mount(container: HTMLElement, virtualTree: any): void {
     this.container = container;
@@ -469,6 +478,34 @@ export class DOMRendererAdapter implements RendererAdapter {
     return el;
   }
 
+  /**
+   * Wrap MCL action handlers so a click reaches exactly one bound element.
+   *
+   * DOM bubbling visits the target first, so the innermost handler marks the
+   * event; ancestor handlers see the mark and skip. `bubble: true` handlers
+   * never mark/check, preserving the legacy "every ancestor runs" behaviour.
+   * Built-in input handlers are not wrapped.
+   */
+  private resolveEventListener(listener: EventListener): EventListener {
+    const action = listener as any;
+    if (this.eventDispatch !== "nearest" || action.__mclEventAction !== true) {
+      return listener;
+    }
+    if (action.__mclBubble === true) {
+      return listener;
+    }
+    if (action.__mclNearestWrapper === undefined) {
+      const wrapper = (event: Event) => {
+        if ((event as any).__mclHandled === true) return;
+        (event as any).__mclHandled = true;
+        return (listener as any)(event);
+      };
+      (wrapper as any).__mclNearestWrapper = true;
+      (action as any).__mclNearestWrapper = wrapper;
+    }
+    return (action as any).__mclNearestWrapper;
+  }
+
   private applyDomProps(el: HTMLElement, props: Record<string, any>): void {
     if (!props) return;
     const normalizedProps = this.normalizeDomProps(props);
@@ -482,8 +519,9 @@ export class DOMRendererAdapter implements RendererAdapter {
     for (const [key, value] of Object.entries(normalizedProps)) {
       if (key.startsWith("on") && typeof value === "function") {
         const eventType = key.slice(2).toLowerCase();
-        el.addEventListener(eventType, value as EventListener);
-        this.registerListener(el, eventType, value as EventListener);
+        const listener = this.resolveEventListener(value as EventListener);
+        el.addEventListener(eventType, listener);
+        this.registerListener(el, eventType, listener);
       } else if (key === "value" && (isInput || isTextarea)) {
         (el as HTMLInputElement | HTMLTextAreaElement).value = String(value ?? "");
         el.setAttribute(key, String(value)); // Also set attribute so it shows in DOM inspector

@@ -21,3 +21,4 @@ class CompileSnapshot(BaseModel):
     executable_artifacts: Optional[Dict[str, Any]] = None
     render_artifacts: Optional[MCLRenderArtifacts] = None
     last_success_snapshot_id: Optional[str] = None
+    runtime_mode: str = "legacy"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socketserver
+import time
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .runtime import ReferenceRuntime
 from .spaces import ReferenceSpace, ReferenceSpaces
+from ..domain.contract.events import normalize_event_binding
 from ..domain.contract.pages import PageRouteError, normalize_route
 from ..domain.contract.skill import agent_session_result
 from ..host.filesystem import FileSpaceError
@@ -87,13 +89,13 @@ def _resolve_action_handler(
             "message": f"No element with id {element_id!r} exists on this route.",
         }
     events = node.get("events") or {}
-    handler = events.get(_event_key(event)) or events.get(event) or events.get("onClick")
-    if not handler:
+    raw_handler = events.get(_event_key(event)) or events.get(event) or events.get("onClick")
+    handler_text, _bubble = normalize_event_binding(raw_handler)
+    if not handler_text:
         return "", {
             "code": "ACTION_HANDLER_NOT_FOUND",
             "message": f"Element {element_id!r} has no {event!r} handler.",
         }
-    handler_text = str(handler).strip()
     if "(" in handler_text:
         method_name = handler_text.split("(", 1)[0].strip()
         if not has_args:
@@ -103,6 +105,16 @@ def _resolve_action_handler(
             }
         return method_name, None
     return handler_text, None
+
+
+SUPPORTED_CONTRACT_VERSIONS = ("2.0.0", "2.1.0")
+
+
+def _contract_version_error(body: Dict[str, Any]) -> Optional[str]:
+    requested = str(body.get("contractVersion") or body.get("contract_version") or "").strip()
+    if requested and requested not in SUPPORTED_CONTRACT_VERSIONS:
+        return f"Unsupported contractVersion {requested!r}; supported: {', '.join(SUPPORTED_CONTRACT_VERSIONS)}"
+    return None
 
 
 def _envelope(
@@ -269,6 +281,9 @@ class ReferenceHost:
         space = self.spaces.get(str(body.get("workspaceId") or ""))
         if space is None:
             return _envelope(ok=False, error="SPACE_NOT_FOUND", content="Space not found.")
+        contract_error = _contract_version_error(body)
+        if contract_error:
+            return _envelope(ok=False, error="CONTRACT_VERSION_UNSUPPORTED", content=contract_error)
         language = str(body.get("language") or "").upper()
         source = str(body.get("source") or "")
         path = str(body.get("path") or "").strip()
@@ -309,11 +324,15 @@ class ReferenceHost:
             space = ReferenceSpace(
                 ref=space.ref, root=space.root, mcl_source=source, mcs_source=space.mcs_source,
                 data=space.data, data_version=space.data_version,
+                pages=space.pages, page_index=space.page_index,
+                runtime_mode=space.runtime_mode,
             )
         elif language == "MCS":
             space = ReferenceSpace(
                 ref=space.ref, root=space.root, mcl_source=space.mcl_source, mcs_source=source,
                 data=space.data, data_version=space.data_version,
+                pages=space.pages, page_index=space.page_index,
+                runtime_mode=space.runtime_mode,
             )
         else:
             return _envelope(ok=False, error="LANGUAGE_UNSUPPORTED", content="language must be MCL or MCS.")
@@ -331,6 +350,9 @@ class ReferenceHost:
         space = self.spaces.get(str(body.get("workspaceId") or ""))
         if space is None:
             return _envelope(ok=False, error="SPACE_NOT_FOUND", content="Space not found.")
+        contract_error = _contract_version_error(body)
+        if contract_error:
+            return _envelope(ok=False, error="CONTRACT_VERSION_UNSUPPORTED", content=contract_error)
         invoke_type = str(body.get("type") or body.get("invokeType") or "CALL_MCS").strip().upper()
         method_name = str(body.get("methodName") or body.get("methodOrEvent") or body.get("method_or_event") or "").strip()
         args = dict(body.get("args") or body.get("inputParameters") or {})
@@ -340,6 +362,7 @@ class ReferenceHost:
         element_id = str(body.get("elementId") or body.get("element_id") or "")
         event = str(body.get("event") or "click")
         is_action = invoke_type in {"TRIGGER_ACTION", "TRIGGER_INTERACTION"}
+        is_page_method = is_action or invoke_type == "CALL_MCL_SCRIPT"
         if invoke_type not in {"CALL_MCS", "CALL_MCL_SCRIPT", "TRIGGER_ACTION", "TRIGGER_INTERACTION"}:
             return _envelope(ok=False, error="INVOKE_TYPE_UNSUPPORTED", content=f"Unsupported invoke type: {invoke_type}")
         if is_action:
@@ -369,6 +392,7 @@ class ReferenceHost:
             component_context_map=component_context_map,
             route=route,
             route_query=route_query,
+            namespace="page" if is_page_method else "service",
         )
         _persist_space_response(self, space, response)
         try:
@@ -395,8 +419,13 @@ class ReferenceHost:
             ),
         )
         envelope["statePatch"] = response.get("statePatch") or {}
+        envelope["stateRemovedKeys"] = list(response.get("stateRemovedKeys") or [])
+        envelope["stateVersion"] = int(response.get("stateVersion") or 0)
         envelope["dataPatch"] = response.get("dataPatch") or {}
         envelope["clientActionList"] = list(response.get("clientActionList") or [])
+        for key in ("route", "page", "invocation", "runtimeContract", "stale"):
+            if key in response:
+                envelope[key] = response[key]
         return envelope
 
     def handle_inspect(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -558,6 +587,10 @@ def make_handler(host: ReferenceHost):
                     return
                 action = "/".join(parts[5:])
                 if action == "runtime/invoke":
+                    contract_error = _contract_version_error(body)
+                    if contract_error:
+                        self._send(400, {"code": "CONTRACT_VERSION_UNSUPPORTED", "message": contract_error})
+                        return
                     response = host.runtime.execute(
                         space,
                         method_name=str(body.get("methodName") or ""),
@@ -566,10 +599,20 @@ def make_handler(host: ReferenceHost):
                         component_context_map=dict(body.get("componentContextMap") or {}),
                         route=str(body.get("route") or body.get("pagePath") or "/"),
                         route_query=dict(body.get("pageQuery") or {}),
+                        # The renderer channel carries page actions and direct
+                        # service calls; `auto` resolves page first, then
+                        # service, without falling back across the route.
+                        namespace="auto",
                     )
                     # Read-only methods never rewrite data.json; dirty methods
                     # persist only their patch.
+                    persist_started = time.perf_counter()
                     _persist_space_response(host, space, response)
+                    if str(os.getenv("MCL_PROFILE", "")).strip().lower() in {"1", "true", "yes", "on"}:
+                        timings = dict(response.get("timings") or {})
+                        timings["persist_ms"] = round((time.perf_counter() - persist_started) * 1000.0, 3)
+                        timings["response_bytes"] = len(json.dumps(response, ensure_ascii=False, default=str).encode("utf-8"))
+                        response["timings"] = timings
                     self._send(200, response)
                     return
                 if action == "runtime/invoke/stream":
@@ -592,6 +635,7 @@ def make_handler(host: ReferenceHost):
                         component_context_map=dict(body.get("componentContextMap") or {}),
                         route=str(body.get("route") or body.get("pagePath") or "/"),
                         route_query=dict(body.get("pageQuery") or {}),
+                        namespace="auto",
                     )
                     _persist_space_response(host, space, response)
                     for index, event in enumerate(events, start=1):

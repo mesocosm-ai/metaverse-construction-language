@@ -1,0 +1,28 @@
+<view>
+[text]
+    {
+        "id": "board_title",
+        "text": "board"
+    }
+[button]
+    {
+        "id": "open_card_btn",
+        "text": "open",
+        "onClick": "open_card"
+    }
+</view>
+
+<script>
+state:
+    card_open: False
+
+def init:
+    @flow:
+        self.card_open = True
+        return {"page": "board"}
+
+def open_card:
+    @flow:
+        self.card_open = True
+        return {"opened": True}
+</script>
