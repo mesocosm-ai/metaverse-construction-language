@@ -24,3 +24,6 @@ Thumbs.db
 
 # Packed plugin tarballs are release artifacts, never sources
 *.tgz
+
+# Runtime V2 generated bench/PoC outputs (dated evidence under sdk/bench/results is committed)
+sdk/bench/results/*.json
