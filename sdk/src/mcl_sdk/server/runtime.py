@@ -275,7 +275,12 @@ class ReferenceRuntime:
                 self.compile(space)
                 entry_id = self.latest_snapshot.get(space.ref.path, "")
                 entry = self.snapshot_repo.get(entry_id) if entry_id else None
-            service_methods = list((getattr(entry, "executable_artifacts", None) or {}).get("methods", [])) if entry else []
+            entry_methods = list((getattr(entry, "executable_artifacts", None) or {}).get("methods", [])) if entry else []
+            service_methods = [
+                method for method in entry_methods
+                if str(getattr(method, "namespace", MethodNamespace.SERVICE.value) or MethodNamespace.SERVICE.value)
+                == MethodNamespace.SERVICE.value
+            ]
             page_methods = self._attach_script_methods(page_snapshot, normalized, mode, diagnostics)
             self._merge_methods(page_snapshot, service_methods + page_methods)
             diagnostics.extend(self._dispatch_diagnostics(page_methods, service_methods, normalized))

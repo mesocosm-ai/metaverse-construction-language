@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .runtime import ReferenceRuntime
+from .runtime import ReferenceRuntime, _dump
 from .spaces import ReferenceSpace, ReferenceSpaces
 from ..domain.contract.events import normalize_event_binding
 from ..domain.contract.pages import PageRouteError, normalize_route
@@ -310,7 +310,7 @@ class ReferenceHost:
                     error=payload.get("error") or "PAGE_NOT_FOUND",
                     content=payload.get("message") or "Page not found.",
                 )
-            diagnostics = list(payload.get("diagnostics") or [])
+            diagnostics = _dump(payload.get("diagnostics") or [])
             failed = any(str(item.get("severity", "")).lower() == "error" for item in diagnostics if isinstance(item, dict))
             artifact = payload.get("artifact") or {}
             return _envelope(
