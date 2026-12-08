@@ -310,6 +310,17 @@ def test_data_roots_travel_with_the_state_patch(host):
     assert response["isPersisted"] is True
 
 
+def test_write_then_read_data_stays_in_the_patch(host):
+    base, _ = host
+    _start(base)
+    response = _invoke(base, "alpha", "write_then_read_data")
+    assert response["ok"] is True
+    assert response["returnData"] == {"ok": True, "count": 2}
+    # A read after the write must not erase the write from the diff.
+    assert response["dataPatch"] == {"bucket": {"count": 2}}
+    assert response["statePatch"]["bucket"] == {"count": 2}
+
+
 def test_strict_mode_refuses_unsupported_syntax(host):
     base, _ = host
     started = _start(base)

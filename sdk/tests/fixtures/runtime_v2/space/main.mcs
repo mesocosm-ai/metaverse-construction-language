@@ -20,6 +20,15 @@ def write_data:
         self.data["bucket"] = {"count": 1}
         return {"ok": True}
 
+def write_then_read_data:
+    @flow:
+        self.data["bucket"] = {"count": 2}
+        again = self.data.get("bucket")
+        count = 0
+        if again is not None:
+            count = again["count"]
+        return {"ok": True, "count": count}
+
 def unsupported_urllib:
     @flow:
         import urllib.request

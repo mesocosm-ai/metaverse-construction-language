@@ -332,8 +332,13 @@ class _SpaceDataProxy(dict):
         # Copy on read: method code mutates the returned root in place, so the
         # live root must be a private copy while the baseline keeps pointing at
         # the caller's untouched document.
+        #
+        # A root this invoke already wrote is not pristine: recording its
+        # current value as the baseline would erase the write from
+        # ``changes()``.  That case (write then read, e.g. a seed followed by a
+        # restore check) is exactly why the write must stay in the patch.
         name = str(key)
-        if name not in self._snapshots:
+        if name not in self._snapshots and name not in self._explicit_dirty:
             original = dict.__getitem__(self, key)
             self._snapshots[name] = original
             dict.__setitem__(self, name, copy.deepcopy(original))
