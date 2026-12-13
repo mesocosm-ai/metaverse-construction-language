@@ -1,5 +1,5 @@
 from enum import Enum
-from typing import Optional, Any
+from typing import Optional, Any, Dict
 from mcl_sdk.model import BaseModel
 
 class ErrorCategory(str, Enum):
@@ -17,3 +17,6 @@ class ServiceErrorObject(BaseModel):
     suggested_action: str
     request_trace_id: str
     fallback_result: Optional[Any] = None
+    # Structured diagnostics the renderer/tools may display without parsing
+    # the message, e.g. ``{"traceback": [...]}`` or capability failure details.
+    details: Optional[Dict[str, Any]] = None

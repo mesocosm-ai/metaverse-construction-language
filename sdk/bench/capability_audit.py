@@ -20,7 +20,7 @@ from mcl_sdk.server.runtime import ReferenceRuntime
 from mcl_sdk.server.spaces import ReferenceSpaces
 
 
-def audit_space(runtime: ReferenceRuntime, spaces: ReferenceSpaces, space_id: str) -> dict:
+def audit_space(runtime: ReferenceRuntime, spaces: ReferenceSpaces, space_id: str, *, compat_imports: bool = False) -> dict:
     space = spaces.get(space_id)
     if space is None:
         return {"space": space_id, "error": "SPACE_NOT_FOUND"}
@@ -55,14 +55,24 @@ def audit_space(runtime: ReferenceRuntime, spaces: ReferenceSpaces, space_id: st
         if getattr(m, "execution_mode", "") == "unsupported"
     ]
     diagnostics = [item for item in (started.get("diagnostics") or []) if str(item.get("code", "")).startswith("MCL-DISPATCH")]
+    capability_methods = [
+        {
+            "method": m.method_name,
+            "capabilities": list(getattr(m, "required_capabilities", None) or []),
+        }
+        for m in methods
+        if getattr(m, "required_capabilities", None)
+    ]
     return {
         "space": space_id,
         "mode_used_for_audit": "strict",
+        "compat_imports": bool(compat_imports),
         "page_methods": len(page_methods),
         "service_methods": len(service_methods),
         "structured": len([m for m in methods if getattr(m, "execution_mode", "") == "structured"]),
         "unsupported": len(unsupported),
         "unsupported_methods": unsupported,
+        "capability_methods": capability_methods,
         "dispatch_diagnostics": diagnostics,
     }
 
@@ -72,6 +82,11 @@ def main(argv=None) -> int:
     parser.add_argument("--spaces-root", default=str(Path.home() / "mcl-spaces"))
     parser.add_argument("--space", action="append", default=[], help="limit to these Space paths")
     parser.add_argument("--out", default="")
+    parser.add_argument(
+        "--compat-imports",
+        action="store_true",
+        help="enable the opt-in stdlib-to-port lowering while auditing",
+    )
     args = parser.parse_args(argv)
     root = Path(args.spaces_root).expanduser()
     if not root.is_dir():
@@ -81,9 +96,9 @@ def main(argv=None) -> int:
     wanted = args.space or [space.path for space in spaces.list()]
     report = []
     for space_id in wanted:
-        runtime = ReferenceRuntime()
+        runtime = ReferenceRuntime(compat_imports=args.compat_imports)
         try:
-            report.append(audit_space(runtime, spaces, space_id))
+            report.append(audit_space(runtime, spaces, space_id, compat_imports=args.compat_imports))
         except Exception as exc:  # noqa: BLE001 - report, do not abort the audit
             report.append({"space": space_id, "error": str(exc)})
     print(json.dumps(report, ensure_ascii=False, indent=2))

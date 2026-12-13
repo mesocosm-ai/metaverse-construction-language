@@ -23,7 +23,8 @@ import { ExpressionEngine } from "./runtime/ExpressionEngine";
 import { EventBridge } from "./runtime/EventBridge";
 import { PollManager } from "./runtime/PollManager";
 import { RenderKernel } from "./render/RenderKernel";
-import { DOMRendererAdapter } from "./render/RendererAdapter";
+import { createRendererAdapter } from "./render/adapter/factory";
+import { RENDERER_CAPABILITY_MATRIX } from "./render/adapter/capabilityMatrix.generated";
 import { StyleRuntime } from "./render/StyleRuntime";
 import { IframeRenderHost } from "./render/IframeRenderHost";
 import { FallbackRenderManager } from "./render/FallbackRenderManager";
@@ -32,6 +33,18 @@ import { resolveInternalHref } from "./runtime/internalLink";
 import { MCLCompileFacade } from "./facade/MCLCompileFacade";
 
 export * from "./types";
+export * from "./render/componentContract.generated";
+export * from "./render/adapter/types";
+export * from "./render/adapter/style";
+export * from "./render/adapter/layout";
+export * from "./render/adapter/paint";
+export * from "./render/adapter/hitTest";
+export * from "./render/adapter/surfaces";
+export * from "./render/adapter/nativeSurface";
+export * from "./render/adapter/capabilityMatrix.generated";
+export { CanvasRendererAdapter } from "./render/adapter/canvasAdapter";
+export { NativeRendererAdapter } from "./render/adapter/nativeAdapter";
+export { createRendererAdapter } from "./render/adapter/factory";
 export { serializeStableViewToMcl } from "./runtime/ViewExportSerializer";
 export * from "./devtools/DebugPanel";
 export * from "./devtools/DiffViewer";
@@ -129,9 +142,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       () => this.routePath
     );
     
-    const adapter = config.renderAdapterType === "dom" 
-      ? new DOMRendererAdapter() 
-      : new DOMRendererAdapter(); // React adapter can be added similarly
+    const adapter = createRendererAdapter(config);
 
     this.renderKernel = new RenderKernel(
       adapter,
@@ -236,6 +247,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.registerPolls(input.pollManifests ?? []);
     
     if (this.container) {
+      this.renderKernel.setPageStyles(this.currentPageNamespace, this.currentStyleText);
       this.styleRuntime.applyCompiledStyles(
         this.container,
         this.currentPageNamespace,
@@ -254,6 +266,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.container = this.resolveMountContainer(container);
     this.attachLinkInterceptor(this.container);
     this.applyDataPhaseAttributes();
+    this.renderKernel.setPageStyles(this.currentPageNamespace, this.currentStyleText);
     this.styleRuntime.applyCompiledStyles(
       this.container,
       this.currentPageNamespace,
@@ -1043,6 +1056,36 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
 
   public getHostSnapshot(): any {
     return this.renderHostSnapshot;
+  }
+
+  /** T3: renderer diagnostics (empty for the DOM adapter). */
+  public getRendererDiagnostics() {
+    return this.renderKernel.getAdapterDiagnostics();
+  }
+
+  /** T3: layout/paint metrics (null for the DOM adapter). */
+  public getRendererMetrics() {
+    return this.renderKernel.getAdapterMetrics();
+  }
+
+  /** T3: capability matrix generated from the component registry. */
+  public getRendererCapabilities() {
+    return RENDERER_CAPABILITY_MATRIX;
+  }
+
+  /** T3: accessibility tree for adapters that paint without DOM elements. */
+  public getA11yTree() {
+    return this.renderKernel.getAdapterA11yTree();
+  }
+
+  /** T3: hit test in adapter viewport coordinates. */
+  public hitTest(x: number, y: number): string | null {
+    return this.renderKernel.hitTest(x, y);
+  }
+
+  /** T3: adapter debug snapshot (layout boxes / diagnostics / metrics). */
+  public getRendererDebugSnapshot() {
+    return this.renderKernel.getAdapterDebugSnapshot();
   }
 
   public getViewComponent(componentId: string): RuntimeComponentHandle | null {

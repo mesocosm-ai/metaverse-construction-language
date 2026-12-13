@@ -1,6 +1,19 @@
 import { renderMarkdownCached } from './markdownRenderer';
 import { isInternalHref } from '../runtime/internalLink';
 import { normalizeOptionList, sameValue, OptionModel } from './optionModel';
+import { resolveRenderRole } from './componentContract.generated';
+import { renderTable } from './components/table';
+import { renderTabView } from './components/tabView';
+import { renderDialog } from './components/dialog';
+import { renderNotice } from './components/notice';
+import { renderFormField } from './components/formField';
+import { renderBadge } from './components/badge';
+import { renderAvatar } from './components/avatar';
+import { renderProgress } from './components/progress';
+import { renderPagination } from './components/pagination';
+import { renderTooltip } from './components/tooltip';
+import { renderPopover } from './components/popover';
+import { renderMenu } from './components/menu';
 
 function insertTextareaIndent(event: Event): void {
   const keyboardEvent = event as KeyboardEvent;
@@ -55,7 +68,7 @@ function withTextareaTabIndent(props: Record<string, any>): void {
 export class BuiltInRenderer {
   static resolve(node: any, virtualNode: any): any {
     const compName = node.componentName || node.component_name;
-    const renderRole = node.renderRole || node.render_role || compName;
+    const renderRole = node.renderRole || node.render_role || resolveRenderRole(compName) || compName;
     const isFallback = node.fallback || node.attributes?.fallback;
     const props = virtualNode.props || {};
 
@@ -363,6 +376,54 @@ export class BuiltInRenderer {
         }
         break;
         
+      case "table":
+        virtualNode = renderTable(virtualNode, props);
+        break;
+
+      case "tab_view":
+        virtualNode = renderTabView(virtualNode, props);
+        break;
+
+      case "dialog":
+        virtualNode = renderDialog(virtualNode, props);
+        break;
+
+      case "notice":
+        virtualNode = renderNotice(virtualNode, props);
+        break;
+
+      case "form_field":
+        virtualNode = renderFormField(virtualNode, props);
+        break;
+
+      case "badge":
+        virtualNode = renderBadge(virtualNode, props);
+        break;
+
+      case "avatar":
+        virtualNode = renderAvatar(virtualNode, props);
+        break;
+
+      case "progress":
+        virtualNode = renderProgress(virtualNode, props);
+        break;
+
+      case "pagination":
+        virtualNode = renderPagination(virtualNode, props);
+        break;
+
+      case "tooltip":
+        virtualNode = renderTooltip(virtualNode, props);
+        break;
+
+      case "popover":
+        virtualNode = renderPopover(virtualNode, props);
+        break;
+
+      case "menu":
+        virtualNode = renderMenu(virtualNode, props);
+        break;
+
       default:
         // Universal Renderer Fallback
         if (node.isBuiltIn === false) {
@@ -372,6 +433,15 @@ export class BuiltInRenderer {
         break;
     }
 
+    // Keep the renderer-provided emit bridge available to imperative
+    // behaviours; the DOM adapter filters __mcl* keys from the DOM.
+    if (typeof props.__mclEmit === "function") {
+      virtualNode.props = {
+        ...(virtualNode.props || {}),
+        __mclEmit: props.__mclEmit,
+        __mclSetComponentState: props.__mclSetComponentState,
+      };
+    }
     // Merge user styles ON TOP of default styles
     virtualNode.styles = { ...defaultStyle, ...virtualNode.styles };
     return virtualNode;

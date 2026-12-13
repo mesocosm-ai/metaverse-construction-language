@@ -1,3 +1,5 @@
+import { COMPONENT_STYLES } from './componentStyles';
+
 export class ThemeInjector {
   static inject(container: HTMLElement) {
     // 注入全局黑白灰极简 CSS 变量
@@ -16,6 +18,16 @@ export class ThemeInjector {
           --mcl-surface: #f5f5f5;
           --mcl-interactive: #000000;
           --mcl-interactive-hover: #333333;
+          --mcl-danger: #c62828;
+          --mcl-success: #2e7d32;
+          --mcl-warning: #b26a00;
+          --mcl-info: #1f6feb;
+          --mcl-radius: 6px;
+          --mcl-focus-ring: #333333;
+          --mcl-overlay: rgba(0, 0, 0, 0.45);
+          --mcl-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+          --mcl-z-overlay: 1000;
+          --mcl-z-tooltip: 900;
         }
         .mcl-root {
           background-color: transparent;
@@ -196,6 +208,7 @@ export class ThemeInjector {
           color: var(--mcl-interactive, #000000);
           text-decoration: underline;
         }
+${COMPONENT_STYLES}
       `;
       ownerDocument.head.appendChild(styleEl);
     }

@@ -1,5 +1,17 @@
 import { buildChartRenderModel } from "./ChartRuntime";
 import { RenderPatch } from "../types";
+import {
+  attachComponentBehavior,
+  detachComponentBehavior,
+  hasComponentBehavior,
+  updateComponentBehavior,
+} from "./componentBehavior";
+import type {
+  A11yNode,
+  AdapterDebugSnapshot,
+  RendererDiagnostic,
+  RendererMetrics,
+} from "./adapter/types";
 
 /**
  * ECharts is only needed once a Space actually mounts a chart, but it used to be
@@ -47,6 +59,13 @@ export interface RendererAdapter {
   update(virtualTree: any, patches?: RenderPatch[]): void;
   unmount(): void;
   setEventDispatch?(mode: "nearest" | "bubble"): void;
+  /** T3: give adapters that own style resolution the compiled page stylesheet. */
+  setPageStyles?(pageNamespace: string, styleText: string): void;
+  getDiagnostics?(): RendererDiagnostic[];
+  getMetrics?(): RendererMetrics;
+  getA11yTree?(): A11yNode[];
+  hitTest?(x: number, y: number): string | null;
+  debugSnapshot?(): AdapterDebugSnapshot;
 }
 
 export class DOMRendererAdapter implements RendererAdapter {
@@ -58,6 +77,8 @@ export class DOMRendererAdapter implements RendererAdapter {
   private registeredListeners = new Map<HTMLElement, Map<string, EventListener>>();
   // 实例键 -> 元素索引：增量补丁定位目标时避免每次 querySelector 全树扫描
   private instanceIndex = new Map<string, HTMLElement>();
+  // 挂载时子树会先渲染到尚未连接的父节点；行为层必须等整棵树接上 DOM 后再初始化焦点/监听。
+  private pendingBehaviors: Array<{ element: HTMLElement; role: string; props: Record<string, any> }> = [];
   // Runtime V2 event dispatch: `nearest` runs only the closest bound element
   // (declared with `bubble: true` to opt back into bubbling); `bubble` is the
   // pre-v2 behaviour where every ancestor handler also fires.
@@ -72,6 +93,7 @@ export class DOMRendererAdapter implements RendererAdapter {
     this.registeredListeners.clear();
     this.instanceIndex.clear();
     this.renderNode(virtualTree, this.container);
+    this.flushPendingBehaviors();
     this.observeContainerCharts();
   }
 
@@ -115,6 +137,7 @@ export class DOMRendererAdapter implements RendererAdapter {
       this.container.innerHTML = "";
       this.registeredListeners.clear();
       this.instanceIndex.clear();
+      this.pendingBehaviors = [];
       this.container = null;
     }
   }
@@ -126,6 +149,7 @@ export class DOMRendererAdapter implements RendererAdapter {
     this.registeredListeners.clear();
     this.instanceIndex.clear();
     this.renderNode(virtualTree, this.container);
+    this.flushPendingBehaviors();
     this.observeContainerCharts();
   }
 
@@ -154,6 +178,7 @@ export class DOMRendererAdapter implements RendererAdapter {
     const opaque = new Set<Node>();
     this.reconcileChildren([virtualTree], this.container, existing, kept, opaque);
     this.removeStrayNodes(this.container, kept, opaque);
+    this.flushPendingBehaviors();
   }
 
   /**
@@ -291,6 +316,10 @@ export class DOMRendererAdapter implements RendererAdapter {
       this.removeRegisteredListeners(element);
     }
     this.removeRegisteredListeners(root);
+    detachComponentBehavior(root);
+    for (const element of Array.from(root.querySelectorAll<HTMLElement>("[data-mcl-component]"))) {
+      detachComponentBehavior(element);
+    }
     root.remove();
   }
 
@@ -334,6 +363,11 @@ export class DOMRendererAdapter implements RendererAdapter {
       // old condition required data-mcl-chart to exist already, so a chart
       // that finished loading never mounted from its placeholder.
       this.syncChartAttribute(el, { chartSpec: payload.chartSpec });
+    }
+    const componentName = el.getAttribute("data-mcl-component") ?? "";
+    if (componentName) {
+      if (hasComponentBehavior(el)) updateComponentBehavior(el, payload.props ?? {});
+      else attachComponentBehavior(el, componentName, payload.props ?? {});
     }
   }
 
@@ -419,6 +453,24 @@ export class DOMRendererAdapter implements RendererAdapter {
     this.registeredListeners.delete(el);
   }
 
+  private queueOrAttachBehavior(element: HTMLElement, role: string, props: Record<string, any>): void {
+    if (element.isConnected) {
+      attachComponentBehavior(element, role, props);
+    } else {
+      this.pendingBehaviors.push({ element, role, props });
+    }
+  }
+
+  private flushPendingBehaviors(): void {
+    const pending = this.pendingBehaviors;
+    this.pendingBehaviors = [];
+    for (const entry of pending) {
+      if (entry.element.isConnected) {
+        attachComponentBehavior(entry.element, entry.role, entry.props);
+      }
+    }
+  }
+
   private renderNode(
     node: any,
     parent: HTMLElement,
@@ -471,6 +523,9 @@ export class DOMRendererAdapter implements RendererAdapter {
     }
 
     parent.insertBefore(el, before);
+    if (node.componentName) {
+      this.queueOrAttachBehavior(el, String(node.renderRole || node.componentName), node.props ?? {});
+    }
 
     if (node.chartSpec) {
       this.renderChart(el, node.chartSpec);
@@ -517,6 +572,9 @@ export class DOMRendererAdapter implements RendererAdapter {
     const isTextarea = tagName === "textarea";
     const isSelect = tagName === "select";
     for (const [key, value] of Object.entries(normalizedProps)) {
+      if (value === undefined || key.startsWith("__")) {
+        continue;
+      }
       if (key.startsWith("on") && typeof value === "function") {
         const eventType = key.slice(2).toLowerCase();
         const listener = this.resolveEventListener(value as EventListener);
@@ -717,7 +775,10 @@ export class DOMRendererAdapter implements RendererAdapter {
   }
 
   private normalizeDomProps(props: Record<string, any>): Record<string, any> {
-    const normalized: Record<string, any> = { ...props };
+    const normalized: Record<string, any> = {};
+    for (const [key, value] of Object.entries(props || {})) {
+      if (value !== undefined && !key.startsWith("__")) normalized[key] = value;
+    }
     const mergedClassNames = [props.class, props.className]
       .flatMap((value) => String(value ?? "").split(/\s+/))
       .map((value) => value.trim())

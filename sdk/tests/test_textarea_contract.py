@@ -30,7 +30,7 @@ state:
         snapshot = self._compile(source)
 
         self.assertTrue(
-            any(item.code == "MCL-INPUT-DEPRECATED-001" for item in snapshot.diagnostics)
+            any(item.code == "MCL-COMP-005" for item in snapshot.diagnostics)
         )
 
     def test_textarea_is_a_builtin_input_component(self) -> None:

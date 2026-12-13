@@ -32,10 +32,17 @@ from ..contract.skill import analyze_skill_flow, is_reserved_skill_method_name
 from .flow_ir import compile_flow
 
 class IRProjector:
-    def __init__(self, language_type: LanguageType, compatibility_profile=None, runtime_mode: object = RuntimeMode.LEGACY):
+    def __init__(
+        self,
+        language_type: LanguageType,
+        compatibility_profile=None,
+        runtime_mode: object = RuntimeMode.LEGACY,
+        compat_imports: bool = False,
+    ):
         self.language_type = language_type
         self.compatibility_profile = compatibility_profile
         self.runtime_mode = RuntimeMode.parse(runtime_mode, default=RuntimeMode.LEGACY)
+        self.compat_imports = bool(compat_imports)
         
     def project_render_ir(self, ast_node: ASTNode) -> IRNode:
         if self.language_type != LanguageType.MCL:
@@ -196,12 +203,22 @@ class IRProjector:
         if self.runtime_mode == RuntimeMode.LEGACY:
             method.execution_mode = ExecutionMode.LEGACY.value
             return
-        flow = compile_flow(normalized_code, inputs=method.input_contract)
+        flow = compile_flow(normalized_code, inputs=method.input_contract, compat_imports=self.compat_imports)
         if flow.supported:
             method.execution_mode = ExecutionMode.STRUCTURED.value
             method.structured_ir = flow.ir
+            method.required_capabilities = list(flow.capabilities)
+            if flow.capabilities:
+                diagnostics.append(
+                    self._diag(
+                        "MCS-CAP-001",
+                        DiagnosticSeverity.INFORMATION,
+                        f"{method.method_name}: 使用能力端口 {', '.join(flow.capabilities)}（未配置时运行期返回 CAPABILITY_UNAVAILABLE）",
+                    )
+                )
             return
         method.unsupported_reasons = list(flow.reasons)
+        method.required_capabilities = list(flow.capabilities)
         if self.runtime_mode == RuntimeMode.STRICT:
             method.execution_mode = ExecutionMode.UNSUPPORTED.value
             severity = DiagnosticSeverity.ERROR

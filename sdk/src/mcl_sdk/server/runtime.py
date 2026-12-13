@@ -53,12 +53,13 @@ from ..domain.parser.flow_ir import (
 from ..domain.parser.ir_generator import IRProjector
 from ..domain.parser.script_parser import ScriptBlockParser
 from ..infrastructure.repository.snapshot_repo import SnapshotRepository
+from ..infrastructure.capabilities import CapabilityRuntime
 from .inspect import inspect_data
 from .spaces import ReferenceSpace
 
-CONTRACT_VERSION = "2.1.0"
+CONTRACT_VERSION = "2.2.0"
 LEGACY_CONTRACT_VERSION = "2.0.0"
-SUPPORTED_CONTRACT_VERSIONS = (CONTRACT_VERSION, LEGACY_CONTRACT_VERSION)
+SUPPORTED_CONTRACT_VERSIONS = ("2.2.0", "2.1.0", "2.0.0")
 PROFILE_NAME = "strict"
 DEFAULT_RUNTIME_MODE = RuntimeMode.COMPAT
 
@@ -184,12 +185,24 @@ def _referenced_data_roots(source: str, data_keys) -> List[str]:
 class ReferenceRuntime:
     """Small in-process runtime that mirrors the a host Space runtime payloads."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        capabilities: Optional[Any] = None,
+        compat_imports: Optional[bool] = None,
+    ) -> None:
+        self.compat_imports = (
+            bool(compat_imports)
+            if compat_imports is not None
+            else str(os.getenv("MCL_CAP_COMPAT_IMPORTS", "0")).strip().lower() in {"1", "true", "yes", "on"}
+        )
+        self.capabilities = capabilities if capabilities is not None else CapabilityRuntime.from_env()
         self.orchestrator = CompileOrchestrator()
         self.snapshot_repo = SnapshotRepository()
         self.executor = MCSExecutionRuntime(
             fallback_manager=ServiceFallbackManager(),
             snapshot_repo=self.snapshot_repo,
+            capabilities=self.capabilities,
+            compat_imports=self.compat_imports,
         )
         self.latest_snapshot: Dict[str, str] = {}
         self.route_snapshots: Dict[tuple[str, str], str] = {}
@@ -221,8 +234,14 @@ class ReferenceRuntime:
         capabilities = {"structured_methods": 0, "legacy_methods": 0, "unsupported_methods": 0}
         legacy_names: List[str] = []
         unsupported_names: List[str] = []
+        capability_names: set[str] = set()
+        capability_methods = 0
         for method in methods or []:
             execution_mode = str(getattr(method, "execution_mode", ExecutionMode.LEGACY.value) or ExecutionMode.LEGACY.value)
+            required = list(getattr(method, "required_capabilities", None) or [])
+            if required:
+                capability_methods += 1
+                capability_names.update(str(name) for name in required)
             if execution_mode == ExecutionMode.STRUCTURED.value:
                 capabilities["structured_methods"] += 1
             elif execution_mode == ExecutionMode.UNSUPPORTED.value:
@@ -233,13 +252,25 @@ class ReferenceRuntime:
                 legacy_names.append(_method_name(method))
         capabilities["legacy_names"] = sorted(set(legacy_names))
         capabilities["unsupported_names"] = sorted(set(unsupported_names))
+        capabilities["capability_methods"] = capability_methods
+        capabilities["capability_names"] = sorted(capability_names)
+        enabled_capabilities = {}
+        if self.capabilities is not None:
+            enabled_capabilities = {
+                name: self.capabilities.enabled(name)
+                for name in ("http", "urls", "files", "documents", "env", "tasks")
+            }
         return {
             "mode": mode.value,
             "contract_version": contract_version_for(mode),
             "execution": "structured" if is_isolated_contract(mode) else "exec",
+            "execution_engine": str(getattr(self.executor, "engine", "tree") or "tree"),
+            "syntax_version": 2,
+            "compat_imports": bool(getattr(self, "compat_imports", False)),
             "state_patch": "diff" if is_isolated_contract(mode) else "full",
             "event_dispatch": "nearest" if is_isolated_contract(mode) else "bubble",
             "capabilities": capabilities,
+            "capability_ports": enabled_capabilities,
         }
 
     # -- page artifacts ---------------------------------------------------
@@ -265,7 +296,7 @@ class ReferenceRuntime:
         )
         diagnostics: List[Any] = list(artifact.diagnostics)
         # Register page-local script methods on a page-specific snapshot.
-        page_snapshot = self.page_compiler.snapshot_for(artifact, contract_version)
+        page_snapshot = self.page_compiler.snapshot_for(artifact, contract_version, mode.value)
         if page_snapshot is not None:
             entry_id = self.latest_snapshot.get(space.ref.path, "")
             entry = self.snapshot_repo.get(entry_id) if entry_id else None
@@ -352,6 +383,7 @@ class ReferenceRuntime:
             profile_name=PROFILE_NAME,
             target="default",
             runtime_mode=mode.value,
+            compat_imports=self.compat_imports,
         ))
         diagnostics.extend(mcl_snapshot.diagnostics)
 
@@ -364,6 +396,7 @@ class ReferenceRuntime:
                 profile_name=PROFILE_NAME,
                 target="default",
                 runtime_mode=mode.value,
+                compat_imports=self.compat_imports,
             ))
             diagnostics.extend(mcs_snapshot.diagnostics)
             service_methods = list((mcs_snapshot.executable_artifacts or {}).get("methods", []))
@@ -462,6 +495,8 @@ class ReferenceRuntime:
         digest = hashlib.sha1()
         digest.update(mode.value.encode("utf-8"))
         digest.update(b"\0")
+        digest.update(("compat_imports=1" if self.compat_imports else "compat_imports=0").encode("utf-8"))
+        digest.update(b"\0")
         digest.update((space.mcl_source or "").encode("utf-8"))
         digest.update(b"\0")
         digest.update((space.mcs_source or "").encode("utf-8"))
@@ -557,6 +592,7 @@ class ReferenceRuntime:
         route: str = ENTRY_ROUTE,
         route_query: Optional[Dict[str, Any]] = None,
         namespace: str = "auto",
+        initiator_session_id: str = "",
     ) -> Dict[str, Any]:
         mode = runtime_mode_for(space)
         isolated = is_isolated_contract(mode)
@@ -595,6 +631,10 @@ class ReferenceRuntime:
                 "task_id": "",
                 "component_context_map": dict(component_context_map or {}),
                 "invocation_id": invocation_id,
+                # The host Session that launched this invocation when the caller
+                # is the host plugin. `trigger_agent_session` forwards it so a
+                # triggered agent session joins the same workspace.
+                "initiator_session_id": str(initiator_session_id or ""),
             },
             state_callback=state_callback,
             full_space_data=False,
@@ -647,6 +687,7 @@ class ReferenceRuntime:
                     "method": method_name,
                     "execution_mode": response.execution_mode,
                     "legacy_reason": response.legacy_reason,
+                    "engine": response.engine,
                     "duration_ms": duration_ms,
                 }
                 payload["runtimeContract"] = {
@@ -729,13 +770,28 @@ class ReferenceRuntime:
             method.execution_mode = ExecutionMode.LEGACY.value
             method.page_state_reads = page_state_reads_from_code(normalized_code)
             return
-        flow = compile_flow(normalized_code, inputs=method.input_contract)
+        flow = compile_flow(
+            normalized_code,
+            inputs=method.input_contract,
+            compat_imports=self.compat_imports,
+        )
         if flow.supported:
             method.execution_mode = ExecutionMode.STRUCTURED.value
             method.structured_ir = flow.ir
             method.page_state_reads = page_state_reads_from_ir(flow.ir)
+            method.required_capabilities = list(flow.capabilities)
+            if flow.capabilities and diagnostics is not None:
+                diagnostics.append(
+                    _make_diag(
+                        "MCS-CAP-001",
+                        DiagnosticSeverity.INFORMATION,
+                        f"{method.method_name}: 使用能力端口 {', '.join(flow.capabilities)}（未配置时运行期返回 CAPABILITY_UNAVAILABLE）",
+                        line=1,
+                    )
+                )
             return
         method.unsupported_reasons = list(flow.reasons)
+        method.required_capabilities = list(flow.capabilities)
         method.page_state_reads = page_state_reads_from_code(normalized_code)
         if mode == RuntimeMode.STRICT:
             method.execution_mode = ExecutionMode.UNSUPPORTED.value
@@ -844,6 +900,7 @@ class ReferenceRuntime:
             profile_name=PROFILE_NAME,
             target="mcs-inspect",
             runtime_mode=mode.value,
+            compat_imports=self.compat_imports,
         ))
         methods = (getattr(snapshot, "executable_artifacts", None) or {}).get("methods", [])
         return {

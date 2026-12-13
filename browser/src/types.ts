@@ -1,3 +1,6 @@
+import type { A11yNode, CanvasAdapterOptions, NativeSurfaceOptions, RendererDiagnostic, RendererMetrics } from "./render/adapter/types";
+import type { RendererCapabilityRow } from "./render/adapter/capabilityMatrix.generated";
+
 /** Orthogonal to UIState: whether the page's first data load is still pending. */
 export type DataPhase = "loading" | "ready";
 
@@ -14,7 +17,15 @@ export interface BrowserRenderSDKConfig {
   spaceId?: string;
   fileUploadAdapter?: FileUploadAdapter;
   runtimeSnapshotId?: string;
-  renderAdapterType: "dom" | "iframe" | "react" | "readonly-html";
+  /**
+   * T3: `dom` stays the default.  `canvas` paints into a 2D surface; `native`
+   * requires a host surface via `rendererOptions.native.surface`.
+   */
+  renderAdapterType: "dom" | "iframe" | "react" | "readonly-html" | "canvas" | "native";
+  rendererOptions?: {
+    canvas?: CanvasAdapterOptions;
+    native?: NativeSurfaceOptions;
+  };
   enableLocalExpressionEvaluation: boolean;
   enableFallbackSnapshot: boolean;
   customComponentMap?: Record<string, any>;
@@ -106,6 +117,16 @@ export interface BrowserRenderHandle {
   getSnapshot(): BrowserRuntimeSnapshot;
   waitForStableViewSnapshot(options?: StableViewWaitOptions): Promise<StableViewCapture>;
   getHostSnapshot(): RenderHostSnapshot | null;
+  /** T3 renderer diagnostics (empty for the DOM adapter). */
+  getRendererDiagnostics?(): RendererDiagnostic[];
+  /** T3 layout/paint metrics (null for the DOM adapter). */
+  getRendererMetrics?(): RendererMetrics | null;
+  /** T3 renderer capability matrix, derived from the component registry. */
+  getRendererCapabilities?(): Record<string, RendererCapabilityRow>;
+  /** T3 hit test used by tests and native shells. */
+  hitTest?(x: number, y: number): string | null;
+  /** T3 accessibility tree for adapters that paint without DOM elements. */
+  getA11yTree?(): A11yNode[];
   getViewComponent(componentId: string): RuntimeComponentHandle | null;
   getDiagnosticsList(): Array<Record<string, any>>;
   setDataPhase(phase: DataPhase): void;

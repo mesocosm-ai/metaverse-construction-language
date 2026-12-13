@@ -13,14 +13,16 @@ from mcl_sdk.application.compiler.page_compiler import (
 
 MAIN_SOURCE = """
 <view>
-[class: heading]
+[div]
+    {"class": "heading"}
     [text: "主界面"]
-[class: link_button]
+[div]
+    {"class": "link_button"}
     [href: "/sub_pages/kb"]
     [text: "打开知识库"]
 </view>
 <style>
-[class: heading]
+{"class":"heading"}
     font-size: 20px
 </style>
 <script>
@@ -31,7 +33,8 @@ state:
 
 KB_SOURCE = """
 <view>
-[class: heading]
+[div]
+    {"class": "heading"}
     [text: "知识库"]
 </view>
 <script>

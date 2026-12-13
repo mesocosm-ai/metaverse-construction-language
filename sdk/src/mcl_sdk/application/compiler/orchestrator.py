@@ -26,6 +26,7 @@ class CompileRequest:
         target: str,
         page_namespace: Optional[str] = None,
         runtime_mode: object = "legacy",
+        compat_imports: bool = False,
     ):
         self.request_id = uuid.uuid4().hex
         self.source_code = source_code
@@ -40,6 +41,8 @@ class CompileRequest:
         # additionally project every method into the structured execution IR
         # and record which executor may run it.
         self.runtime_mode = str(getattr(runtime_mode, "value", runtime_mode) or "legacy")
+        # Opt-in lowering of a curated stdlib subset onto capability ports.
+        self.compat_imports = bool(compat_imports)
 
 class CompileOrchestrator:
     def __init__(self):
@@ -77,6 +80,7 @@ class CompileOrchestrator:
             request.language_type,
             compatibility_profile=profile,
             runtime_mode=request.runtime_mode,
+            compat_imports=request.compat_imports,
         )
         ir_node = None
         executable_artifacts = None

@@ -13,22 +13,13 @@ import {
   UploadedFileDescriptor,
 } from "../types";
 
+import { VirtualElement, VirtualTree } from "./virtualTree";
+import {
+  componentInputContextDefault,
+  resolveRenderRole,
+} from "./componentContract.generated";
+
 const DEFAULT_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
-
-type VirtualTree = string | number | null | VirtualElement;
-
-interface VirtualElement {
-  tag: string;
-  key: string;
-  instanceKey: string;
-  componentName?: string;
-  renderRole?: string;
-  props: Record<string, any>;
-  styles: Record<string, any>;
-  children: VirtualTree[];
-  dangerouslySetInnerHTML?: string;
-  chartSpec?: Record<string, any>;
-}
 
 interface NormalizedNode {
   id: string;
@@ -143,6 +134,31 @@ export class RenderKernel {
 
   public setRuntimeSnapshotId(runtimeSnapshotId: string): void {
     this.runtimeSnapshotId = runtimeSnapshotId;
+  }
+
+  /** T3: forward the compiled page stylesheet to adapters that resolve styles. */
+  public setPageStyles(pageNamespace: string, styleText: string): void {
+    this.adapter.setPageStyles?.(pageNamespace, styleText);
+  }
+
+  public getAdapterDiagnostics() {
+    return this.adapter.getDiagnostics?.() ?? [];
+  }
+
+  public getAdapterMetrics() {
+    return this.adapter.getMetrics?.() ?? null;
+  }
+
+  public getAdapterA11yTree() {
+    return this.adapter.getA11yTree?.() ?? [];
+  }
+
+  public getAdapterDebugSnapshot() {
+    return this.adapter.debugSnapshot?.() ?? null;
+  }
+
+  public hitTest(x: number, y: number): string | null {
+    return this.adapter.hitTest?.(x, y) ?? null;
   }
 
   /** Toggle automatic skeleton placeholders for unresolved data bindings. */
@@ -306,7 +322,7 @@ export class RenderKernel {
       id: String(node.id ?? node.node_id ?? this.nextFallbackNodeId()),
       type,
       componentName: node.componentName ?? node.component_name ?? node.tag,
-      renderRole: node.renderRole ?? node.render_role,
+      renderRole: node.renderRole ?? node.render_role ?? resolveRenderRole(node.componentName ?? node.component_name ?? node.tag),
       textContent: node.textContent ?? node.content ?? node.text,
       attributes,
       events: { ...(node.events ?? {}) },
@@ -891,15 +907,17 @@ export class RenderKernel {
       props["aria-busy"] = Boolean(componentState.isExecuting);
     }
     this.attachBuiltinInputHandlers(node, props, instanceKey, inputContext);
+    const eventHandlers = new Map<string, (domEvent?: Event, explicit?: Record<string, any>) => Promise<void>>();
+    const normalizeEventKey = (name: string): string => String(name ?? "").replace(/^on/i, "").toLowerCase();
     for (const [eventName, rawAction] of Object.entries(node.events)) {
       const { handler: actionName, bubble } = this.normalizeEventEntry(rawAction);
       if (!actionName) continue;
       const existingHandler = props[eventName];
-      const eventHandler = async (domEvent?: Event) => {
+      const eventHandler = async (domEvent?: Event, explicit?: Record<string, any>) => {
         if (existingHandler) {
           await existingHandler(domEvent);
         }
-        const eventPayload = this.extractEventPayload(domEvent);
+        const eventPayload = { ...this.extractEventPayload(domEvent), ...(explicit ?? {}) };
         const optimisticSelectedMonitorId = String(
           props["data-mcl-optimistic-selected-monitor-id"] ?? ""
         ).trim();
@@ -907,12 +925,17 @@ export class RenderKernel {
         // extractEventPayload 读到的只是 DOM 字符串(checkbox 甚至返回 undefined),若再次写入会覆盖原始值。
         // 故对原生选择类组件优先保留组件状态里已写入的 input_context。
         const componentState = this.viewStateStore.getComponentState(instanceKey);
+        const explicitInputContext = explicit && Object.prototype.hasOwnProperty.call(explicit, "input_context")
+          ? explicit.input_context
+          : undefined;
         const resolvedInputContext =
           (this.isNativeSelectionInput(node.componentName) || node.componentName === "upload") &&
           componentState.input_context !== undefined
             ? componentState.input_context
-            : eventPayload.input_context;
-        if (this.isInputEvent(eventName) && resolvedInputContext !== undefined) {
+            : explicitInputContext !== undefined
+              ? explicitInputContext
+              : eventPayload.input_context;
+        if ((this.isInputEvent(eventName) || this.isInputComponent(node.componentName)) && resolvedInputContext !== undefined) {
           this.viewStateStore.writeComponentState(
             instanceKey,
             { input_context: resolvedInputContext },
@@ -945,7 +968,31 @@ export class RenderKernel {
       (eventHandler as any).__mclEventAction = true;
       (eventHandler as any).__mclBubble = bubble;
       props[eventName] = eventHandler;
+      eventHandlers.set(normalizeEventKey(eventName), eventHandler);
     }
+    // Composite primitives (table selection, tabs, dialog close, menu select)
+    // emit through this helper instead of fabricating DOM events.  If the page
+    // did not bind the event, an input_context payload still updates the local
+    // component state so selection stays usable without a server round-trip.
+    props.__mclEmit = async (eventName: string, payload: Record<string, any> = {}) => {
+      const normalized = normalizeEventKey(String(eventName));
+      const handler = eventHandlers.get(normalized);
+      if (handler) {
+        await handler(undefined, payload);
+        return;
+      }
+      if (payload && Object.prototype.hasOwnProperty.call(payload, "input_context")) {
+        this.viewStateStore.writeComponentState(
+          instanceKey,
+          { input_context: payload.input_context },
+          "用户输入",
+          `emit-${instanceKey}`
+        );
+      }
+    };
+    props.__mclSetComponentState = (patch: Record<string, any>) => {
+      this.viewStateStore.writeComponentState(instanceKey, patch, "脚本方法", `emit-${instanceKey}`);
+    };
     return props;
   }
 
@@ -1262,10 +1309,11 @@ export class RenderKernel {
   }
 
   private isInputComponent(componentName?: string): boolean {
-    return Boolean(
-      componentName &&
-        ["input", "text_input", "textarea", "select", "radio", "checkbox", "time_select", "upload"].includes(componentName)
-    );
+    if (!componentName) return false;
+    if (["input", "text_input", "textarea", "select", "radio", "checkbox", "time_select", "upload"].includes(componentName)) {
+      return true;
+    }
+    return componentInputContextDefault(componentName) !== undefined;
   }
 
   /** 原生选择类组件:select/radio/checkbox 的 input_context 由内建 handler 以原始值写入组件状态。 */
@@ -1296,6 +1344,18 @@ export class RenderKernel {
         return props["默认时间"] ?? props.value ?? "";
       case "upload":
         return [];
+      case "table":
+        return [];
+      case "tab_view": {
+        if (props.input_context !== undefined) return props.input_context;
+        if (props.active !== undefined) return props.active;
+        const tabs = Array.isArray(props.tabs) ? props.tabs : [];
+        const first = tabs[0];
+        if (first && typeof first === "object") return String((first as any).key ?? (first as any).id ?? "");
+        return first === undefined || first === null ? "" : String(first);
+      }
+      case "pagination":
+        return props.input_context ?? props.page ?? 1;
       default:
         return undefined;
     }
@@ -1422,18 +1482,18 @@ export class RenderKernel {
       return;
     }
     if (previous.tag !== next.tag || previous.instanceKey !== next.instanceKey) {
-      patches.push(this.createPatch("replace", next.instanceKey, { previous, next }));
+      patches.push(this.createPatch("replace", next.instanceKey ?? targetKey, { previous, next }));
       return;
     }
     if (!this.nodePropsEqual(previous, next)) {
-      patches.push(this.createPatch("update-props", next.instanceKey, {
+      patches.push(this.createPatch("update-props", next.instanceKey ?? targetKey, {
         props: next.props,
         styles: next.styles,
         dangerouslySetInnerHTML: next.dangerouslySetInnerHTML,
         chartSpec: next.chartSpec,
       }));
     }
-    this.diffChildren(previous.children, next.children, next.instanceKey, patches);
+    this.diffChildren(previous.children, next.children, next.instanceKey ?? targetKey, patches);
   }
 
   private diffChildren(

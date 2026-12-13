@@ -129,6 +129,29 @@ class SvgStyleResolutionTests(unittest.TestCase):
         self.assertNotEqual(svg.get("fallback"), True)
         self.assertNotIn("content: <svg", snapshot.render_artifacts.style.css_text)
 
+    def test_svg_click_event_reaches_the_render_ir(self) -> None:
+        source = """
+<view>
+    [svg]
+        {"class": "icon", "onClick": "open_detail"}
+</view>
+""".strip()
+
+        snapshot = CompileOrchestrator().compile(
+            CompileRequest(
+                source_code=source,
+                language_type=LanguageType.MCL,
+                contract_version="2.2.0",
+                profile_name="strict",
+                target="browser",
+                runtime_mode="compat",
+            )
+        )
+
+        svg = self._find_svg(snapshot.ir_node.model_dump(mode="json"))
+        self.assertIsNotNone(svg)
+        self.assertEqual(svg.get("events"), {"onClick": "open_detail"})
+
     def _find_svg(self, node: dict):
         if node.get("component_name") == "svg":
             return node

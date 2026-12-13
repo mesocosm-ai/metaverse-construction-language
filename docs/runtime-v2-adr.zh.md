@@ -119,3 +119,67 @@
 | 解释器内直接 `import urllib` 等标准库 | 等于把网络/文件/进程能力暴露给沙箱 |
 | 一次性替换 Python 执行器 | 任务明确不做；`compat` 已能灰度 |
 | 用 `statePatch` 整份状态只换执行器 | 无法验证「状态补丁」契约，响应体积也没有收益 |
+
+## 2.2.0 增量决策（2026-12-08）
+
+### D9 宿主能力端口是唯一授权入口，默认关闭
+
+新增 `http`/`urls`/`files`/`documents`/`env`/`tasks` 六个端口。每个端口默认
+关闭（`urls` 与标准库文档解析除外），未配置时返回稳定
+`CAPABILITY_UNAVAILABLE`；域名/根目录/环境键/任务名全部是显式白名单，端口调用
+计入共享预算并受超时/取消约束。
+
+**为什么不直接 import 标准库**：`urllib`/`open`/`zipfile`/`subprocess` 会把
+网络、文件与进程能力直接交给沙箱；端口把「语言能力」与「宿主能力」分开，并让
+每次调用可审计、可限额、可稳定失败。
+
+**为什么默认关闭**：现有 Space 不应因为 SDK 升级而获得网络/文件权限；灰度时
+先由宿主显式配置，错误码可观测。
+
+### D10 兼容 lowering 是显式开关，不静默改语义
+
+`MCL_CAP_COMPAT_IMPORTS=1` 时，编译期把语料实际使用的标准库形态映射到端口背书
+的 façade：`urllib.request/parse`、只读 `open`、`os.path`、`zipfile`、
+`xml.etree.ElementTree`、`csv`/`io`/`html`/`zlib`。默认关闭；关闭时这些 import
+仍是 `MCS-FLOW-002`，方法留在 `compat` 的旧 `exec` 路径。
+
+**为什么不是默认打开**：`open` 的路径范围、`urllib` 的域名范围都是策略选择；
+默认打开会让现有 Space 的行为在升级后变化。开关 + 差分审计让「同一份源码在两
+种模式下可对照」，验证通过后再决定是否默认打开。
+
+**为什么不支持 `subprocess`/`sys`/`tempfile`/`docx`/`pypdf`/`fitz`**：通用进程
+执行与第三方文档库不在本阶段范围；`tasks` 只接受声明式 argv，docx/pdf 需要宿主
+显式注册适配器，缺失时 `CAPABILITY_ADAPTER_MISSING`。
+
+### D11 编译执行器：先闭包分派，以基准决定默认
+
+`CompiledFlowInterpreter` 把 IR 编译成闭包/分派表，方法级缓存按 IR 哈希命中；
+树遍历解释器保留为参考实现与默认引擎。语义对齐由 `test_compiled_executor.py`
+的树/编译逐项对照保证。
+
+**为什么不直接写字节码 VM**：先用闭包验证「去 dict 分派」的收益与复杂度；基准
+显示当前 kanban 链路上 compiled 约慢 10–15%（每节点 Python 函数调用开销），
+因此默认 `tree`，compiled 作为可切换实现保留。这个结论是基准驱动的，不把
+「换了执行器」当作达标依据。
+
+### D12 控制类错误不可被业务异常吞掉
+
+`EXECUTION_BUDGET_EXCEEDED` / `EXECUTION_TIMEOUT` / `EXECUTION_CANCELLED` /
+`CALL_DEPTH_EXCEEDED` 抛 `ExecutionControlError`（`BaseException` 子类）。业务
+`except Exception` 仍能处理普通错误，但不能把预算/取消吞掉。
+
+**为什么现在修**：compat 语料里大量 `try/except Exception`；若预算错误仍是
+`Exception`，端口超时或死循环可能被业务分支捕获后继续执行，预算形同虚设。
+
+### 2.2.0 结果
+
+- 默认（lowering 关）：559/573 方法结构化（5 个业务 Space + sample-lab；
+  `lambda`/`ord` 关闭 6 个缺口，剩余 14 个是文件/网络/进程能力）。
+- lowering 开：570/573；仅 `_docx_to_markdown`、`_pdf_to_text`、`sync_gsc_now`
+  仍不可支持。
+- 差分：6 个 Space（5 个业务 Space + sample-lab）静态全量 + 动态 11 个只读用例，
+  strict/legacy 方法返回值、错误码、最终状态与 dataPatch 零分歧；Space 源码
+  SHA-256 不变。
+- 三引擎基准（10 轮/步）：tree invoke p50 25.1ms、compiled 27.6ms、legacy
+  44.6ms；峰值内存 tree 1162KB、compiled 1075KB、legacy 1476KB。详见
+  [`runtime-v2-baseline.zh.md`](./runtime-v2-baseline.zh.md)。

@@ -82,7 +82,7 @@ def test_lists_file_spaces(host):
 def test_start_payload_has_runtime_contract(host):
     base, _ = host
     payload = _get(base, "/api/space/spaces/alpha/runtime/start")
-    assert payload["contract_version"] == "2.1.0"
+    assert payload["contract_version"] == "2.2.0"
     assert payload["ir_tree"]["node_type"]
     assert payload["snapshot_id"]
     assert payload["error"] == ""
@@ -565,3 +565,15 @@ def test_inspect_data_path_navigates_schema_without_values(host, spaces_root: Pa
     })
     assert rows["returnData"]["data"]["node"]["schema"]["fields"]["id"]["type"] == "string"
     assert "secret-one" not in json.dumps(rows["returnData"]["data"])
+
+
+def test_capabilities_endpoint_exposes_redacted_policy(host):
+    base, _ = host
+    payload = _get(base, "/api/internal/mcl/capabilities")
+    assert payload["ok"] is True
+    assert payload["engine"] in {"tree", "compiled"}
+    assert payload["config"]["urls"]["enabled"] is True
+    assert isinstance(payload["config"]["http"]["enabled"], bool)
+    # No values are echoed, only key names/policy.
+    assert "env" in payload["config"]
+    assert "keys" in payload["config"]["env"]

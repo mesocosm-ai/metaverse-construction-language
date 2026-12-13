@@ -22,6 +22,8 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from ...domain.parser.flow_ir import ALLOWED_BUILTINS, ALLOWED_EXCEPTIONS, FLOW_IR_VERSION
 
+_MISSING = object()
+
 
 class InterpretationError(Exception):
     """A structured runtime failure with a stable error code."""
@@ -31,6 +33,27 @@ class InterpretationError(Exception):
         self.code = code
         self.message = message
         self.line = int(line or 0)
+        # Filled in by the interpreter/executor boundary: method frames from
+        # innermost to outermost, each ``{namespace, method, line, op}``.
+        self.frames: List[Dict[str, Any]] = []
+
+
+class ExecutionControlError(BaseException):
+    """Budget/timeout/cancel/depth failures that user code cannot catch.
+
+    ``compat``-era methods wrap host calls in ``except Exception`` blocks; a
+    plain ``InterpretationError`` would let those blocks swallow the execution
+    budget.  Control failures derive from ``BaseException`` so only the runtime
+    boundary handles them, while ``except Exception`` in a Space still works for
+    ordinary errors.
+    """
+
+    def __init__(self, code: str, message: str, line: int = 0) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.line = int(line or 0)
+        self.frames: List[Dict[str, Any]] = []
 
 
 class _ReturnSignal(Exception):
@@ -47,8 +70,87 @@ class _ContinueSignal(Exception):
 
 
 class _RaiseSignal(Exception):
-    def __init__(self, value: Any) -> None:
+    def __init__(self, value: Any, cause: Any = None) -> None:
         self.value = value
+        self.cause = cause
+
+
+class Scope:
+    """A lambda/comprehension scope layered over its defining scope.
+
+    The defining scope is kept by reference, so a closure observes later
+    mutations exactly like CPython's cell variables.
+    """
+
+    __slots__ = ("values", "parent")
+
+    def __init__(self, values: Optional[Dict[str, Any]] = None, parent: Any = None) -> None:
+        self.values: Dict[str, Any] = dict(values or {})
+        self.parent = parent
+
+    def lookup(self, name: str) -> tuple[bool, Any]:
+        if name in self.values:
+            return True, self.values[name]
+        parent = self.parent
+        if isinstance(parent, Scope):
+            return parent.lookup(name)
+        if isinstance(parent, Mapping):
+            if name in parent:
+                return True, parent[name]
+        return False, None
+
+    def __contains__(self, name: str) -> bool:
+        found, _ = self.lookup(name)
+        return found
+
+    def set(self, name: str, value: Any) -> None:
+        self.values[name] = value
+
+    def pop(self, name: str) -> None:
+        self.values.pop(name, None)
+
+
+class _Closure:
+    """A compiled ``lambda`` value executed by the interpreting runtime."""
+
+    __slots__ = ("interpreter", "params", "body", "defining_scope", "line")
+
+    def __init__(
+        self,
+        interpreter: "FlowInterpreter",
+        params: List[tuple[str, Any]],
+        body: Any,
+        defining_scope: Any,
+        line: int = 0,
+    ) -> None:
+        self.interpreter = interpreter
+        self.params = list(params)
+        self.body = body
+        self.defining_scope = defining_scope
+        self.line = int(line or 0)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        values: Dict[str, Any] = {}
+        params = self.params
+        if len(args) > len(params):
+            raise TypeError(
+                f"lambda 期望最多 {len(params)} 个位置参数，实际 {len(args)} 个"
+            )
+        for index, (name, default) in enumerate(params):
+            if index < len(args):
+                values[name] = args[index]
+            elif name in kwargs:
+                values[name] = kwargs[name]
+            elif default is not _MISSING:
+                values[name] = default
+            else:
+                raise TypeError(f"lambda 缺少参数 {name}")
+        extra = set(kwargs) - {name for name, _ in params}
+        if extra:
+            raise TypeError(f"lambda 收到未知参数 {sorted(extra)}")
+        scope = Scope(values, parent=self.defining_scope)
+        self.interpreter.budget.tick(self.line)
+        return self.interpreter._eval(self.body, scope)
 
 
 _BINARY_OPERATORS: Dict[str, Callable[[Any, Any], Any]] = {
@@ -86,7 +188,8 @@ class Bindings:
 
     ``globals`` holds the runtime-provided objects (``self``, ``db``, ``ctx``,
     ``mcs``); ``modules`` holds the whitelisted capability namespaces;
-    ``exceptions`` holds the exception classes that may be raised/caught.
+    ``exceptions`` holds the exception classes that may be raised/caught;
+    ``capabilities`` holds the host capability ports (``http``, ``files``, ...).
     """
 
     def __init__(
@@ -96,29 +199,71 @@ class Bindings:
         modules: Optional[Dict[str, Any]] = None,
         builtins: Optional[Dict[str, Any]] = None,
         exceptions: Optional[Dict[str, Any]] = None,
+        capabilities: Optional[Dict[str, Any]] = None,
+        extra_builtins: Optional[Dict[str, Any]] = None,
+        extra_exceptions: Optional[Dict[str, Any]] = None,
         run_awaitable: Optional[Callable[[Any], Any]] = None,
         resolve_service: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.globals = dict(globals or {})
         self.modules = dict(modules or {})
         self.builtins = dict(builtins or _default_builtins())
+        if extra_builtins:
+            self.builtins.update(extra_builtins)
         self.exceptions = dict(exceptions or _default_exceptions())
+        if extra_exceptions:
+            self.exceptions.update(extra_exceptions)
+        self.capabilities = dict(capabilities or {})
         self.run_awaitable = run_awaitable or (lambda value: value)
         self.resolve_service = resolve_service
 
     # -- name resolution -------------------------------------------------
-    def resolve(self, name: str, local: Optional[Dict[str, Any]] = None) -> Any:
-        if local is not None and name in local:
-            return local[name]
+    def resolve(self, name: str, local: Optional[Any] = None) -> Any:
+        if local is not None:
+            if isinstance(local, Scope):
+                found, value = local.lookup(name)
+                if found:
+                    return value
+            elif name in local:
+                return local[name]
         if name in self.globals:
             return self.globals[name]
         if name in self.modules:
             return self.modules[name]
+        if name in self.capabilities:
+            return self.capabilities[name]
         if name in self.exceptions:
             return self.exceptions[name]
         if name in self.builtins:
             return self.builtins[name]
         raise InterpretationError("UNDEFINED_NAME", f"未定义或不可用的名称 {name}")
+
+    # -- module resolution ----------------------------------------------
+    def resolve_module(self, module_name: str) -> Any:
+        """Resolve a dotted import path from the bound façade roots.
+
+        Never touches ``sys.modules``: the only modules reachable here are the
+        whitelisted namespaces the runtime put in ``modules``.
+        """
+
+        parts = [part for part in str(module_name or "").split(".") if part]
+        if not parts:
+            raise InterpretationError("CAPABILITY_UNAVAILABLE", "未声明能力模块")
+        module = self.modules.get(parts[0])
+        if module is None:
+            raise InterpretationError(
+                "CAPABILITY_UNAVAILABLE",
+                f"不可用的能力模块 {module_name}",
+            )
+        for part in parts[1:]:
+            try:
+                module = getattr(module, part)
+            except AttributeError as exc:
+                raise InterpretationError(
+                    "CAPABILITY_UNAVAILABLE",
+                    f"{'.'.join(parts)} 不是可用的能力模块路径",
+                ) from exc
+        return module
 
 
 def _default_builtins() -> Dict[str, Any]:
@@ -157,6 +302,7 @@ class ExecutionBudget:
         self.cancel_event = cancel_event
         self.steps = 0
         self.depth = 0
+        self.io_calls = 0
         self.started_at = time_source()
         self.time_source = time_source
         self._last_check = 0
@@ -165,15 +311,44 @@ class ExecutionBudget:
     def reset(self) -> None:
         self.steps = 0
         self.depth = 0
+        self.io_calls = 0
         self.started_at = self.time_source()
         self._last_check = 0
         self.deadline_at = self.started_at + (self.deadline_ms / 1000.0)
+
+    def remaining_ms(self) -> int:
+        return max(0, int((self.deadline_at - self.time_source()) * 1000.0))
+
+    def _cancelled(self) -> bool:
+        if self.cancel_event is None:
+            return False
+        try:
+            return bool(self.cancel_event.is_set())
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    def note_io(self) -> None:
+        """Account for one capability call and enforce cancel/deadline now.
+
+        Wall-clock and cancellation are checked on every port call, not only
+        every 256 interpreter steps, because a single blocked port call can
+        consume the whole budget.
+        """
+
+        self.io_calls += 1
+        if self._cancelled():
+            raise ExecutionControlError("EXECUTION_CANCELLED", "执行已取消")
+        if self.time_source() > self.deadline_at:
+            raise ExecutionControlError(
+                "EXECUTION_TIMEOUT",
+                f"执行超过 {self.deadline_ms}ms",
+            )
 
     def enter_call(self) -> None:
         self.depth += 1
         if self.depth > self.max_depth:
             self.depth -= 1
-            raise InterpretationError(
+            raise ExecutionControlError(
                 "CALL_DEPTH_EXCEEDED",
                 f"调用深度超过上限 {self.max_depth}",
             )
@@ -185,7 +360,7 @@ class ExecutionBudget:
     def tick(self, line: int = 0) -> None:
         self.steps += 1
         if self.steps > self.max_steps:
-            raise InterpretationError(
+            raise ExecutionControlError(
                 "EXECUTION_BUDGET_EXCEEDED",
                 f"执行预算超过上限 {self.max_steps} 步",
                 line,
@@ -193,15 +368,10 @@ class ExecutionBudget:
         if self.steps - self._last_check < 256:
             return
         self._last_check = self.steps
-        if self.cancel_event is not None:
-            try:
-                cancelled = bool(self.cancel_event.is_set())
-            except Exception:  # pragma: no cover - defensive
-                cancelled = False
-            if cancelled:
-                raise InterpretationError("EXECUTION_CANCELLED", "执行已取消", line)
+        if self._cancelled():
+            raise ExecutionControlError("EXECUTION_CANCELLED", "执行已取消", line)
         if self.time_source() > self.deadline_at:
-            raise InterpretationError(
+            raise ExecutionControlError(
                 "EXECUTION_TIMEOUT",
                 f"执行超过 {self.deadline_ms}ms",
                 line,
@@ -211,9 +381,20 @@ class ExecutionBudget:
 class FlowInterpreter:
     """Execute one flow-IR body against a :class:`Bindings` scope."""
 
-    def __init__(self, bindings: Bindings, budget: Optional[ExecutionBudget] = None) -> None:
+    def __init__(
+        self,
+        bindings: Bindings,
+        budget: Optional[ExecutionBudget] = None,
+        *,
+        method_name: str = "",
+        namespace: str = "",
+    ) -> None:
         self.bindings = bindings
         self.budget = budget or ExecutionBudget()
+        self.method_name = str(method_name or "")
+        self.namespace = str(namespace or "")
+        self.current_line = 0
+        self.current_op = ""
 
     def run(self, ir: Mapping[str, Any], inputs: Optional[Mapping[str, Any]] = None) -> Any:
         body = list((ir or {}).get("body") or [])
@@ -222,7 +403,31 @@ class FlowInterpreter:
             self._execute_block(body, local)
         except _ReturnSignal as signal:
             return signal.value
+        except _RaiseSignal as signal:
+            if isinstance(signal.value, BaseException):
+                raise signal.value from signal.cause
+            raise InterpretationError(
+                "MCS-FLOW-001",
+                f"raise 的值不是异常对象: {type(signal.value).__name__}",
+                self.current_line,
+            )
+        except (InterpretationError, ExecutionControlError) as exc:
+            self._attach_frame(exc)
+            raise
         return None
+
+    def _attach_frame(self, error: Any) -> None:
+        frame = {
+            "namespace": self.namespace,
+            "method": self.method_name,
+            "line": int(getattr(error, "line", 0) or self.current_line or 0),
+            "op": self.current_op,
+        }
+        frames = getattr(error, "frames", None)
+        if frames is None:
+            frames = []
+        if not frames or frames[0] != frame:
+            error.frames = [frame] + list(frames)
 
     # -- statements ------------------------------------------------------
     def _execute_block(self, block: Iterable[Mapping[str, Any]], local: Dict[str, Any]) -> None:
@@ -230,7 +435,10 @@ class FlowInterpreter:
             self._execute(statement, local)
 
     def _execute(self, statement: Mapping[str, Any], local: Dict[str, Any]) -> None:
-        self.budget.tick(int(statement.get("line") or 0))
+        line = int(statement.get("line") or 0)
+        self.current_line = line
+        self.current_op = str(statement.get("op") or "")
+        self.budget.tick(line)
         op = statement.get("op")
         if op == "assign":
             value = self._eval(statement.get("value"), local)
@@ -290,7 +498,17 @@ class FlowInterpreter:
             exc_node = statement.get("exc")
             if exc_node is None:
                 raise _RaiseSignal(Exception())
-            raise _RaiseSignal(self._eval(exc_node, local))
+            cause = self._eval(statement.get("cause"), local) if statement.get("cause") is not None else None
+            value = self._eval(exc_node, local)
+            if cause is not None:
+                try:
+                    value.__cause__ = cause
+                except Exception:  # pragma: no cover - defensive
+                    pass
+            raise _RaiseSignal(value, cause)
+        if op == "with":
+            self._execute_with(statement, local)
+            return
         if op == "try":
             self._execute_try(statement, local)
             return
@@ -334,6 +552,53 @@ class FlowInterpreter:
         finally:
             self._execute_block(statement.get("finalbody") or [], local)
 
+    def _execute_with(self, statement: Mapping[str, Any], local: Dict[str, Any]) -> None:
+        items = list(statement.get("items") or [])
+
+        def run(index: int) -> None:
+            if index >= len(items):
+                self._execute_block(statement.get("body") or [], local)
+                return
+            item = items[index]
+            manager = self._eval(item.get("context"), local)
+            enter = getattr(manager, "__enter__", None)
+            if not callable(enter):
+                raise InterpretationError(
+                    "MCS-FLOW-001",
+                    f"with 上下文不可用: {type(manager).__name__} 没有 __enter__",
+                    int(item.get("line") or statement.get("line") or 0),
+                )
+            value = enter()
+            if item.get("optional_vars") is not None:
+                self._assign(item.get("optional_vars"), value, local)
+            try:
+                run(index + 1)
+            except (ExecutionControlError, _ReturnSignal, _BreakSignal, _ContinueSignal):
+                self._exit_context(manager, None, None, None)
+                raise
+            except BaseException as exc:
+                error_value = exc.value if isinstance(exc, _RaiseSignal) else exc
+                if self._exit_context(manager, type(error_value), error_value, getattr(error_value, "__traceback__", None)):
+                    return
+                raise
+            else:
+                self._exit_context(manager, None, None, None)
+
+        run(0)
+
+    @staticmethod
+    def _exit_context(manager: Any, exc_type: Any, exc: Any, tb: Any) -> bool:
+        exit_method = getattr(manager, "__exit__", None)
+        if not callable(exit_method):
+            return False
+        try:
+            return bool(exit_method(exc_type, exc, tb))
+        except (ExecutionControlError, _ReturnSignal, _BreakSignal, _ContinueSignal):
+            raise
+        except BaseException:
+            # A failing __exit__ must not mask the original user exception.
+            return False
+
     def _matches_handler(self, handler: Mapping[str, Any], error: Any, local: Dict[str, Any]) -> bool:
         type_node = handler.get("type")
         if type_node is None:
@@ -347,8 +612,9 @@ class FlowInterpreter:
     def _execute_import(self, statement: Mapping[str, Any], local: Dict[str, Any]) -> None:
         module_name = str(statement.get("module") or "")
         names = list(statement.get("names") or [])
+        line = int(statement.get("line") or 0)
         if module_name:
-            module = self._require_module(module_name, int(statement.get("line") or 0))
+            module = self.bindings.resolve_module(module_name)
             for alias in names:
                 name = str(alias.get("name") or "")
                 bound = str(alias.get("as") or name)
@@ -358,37 +624,33 @@ class FlowInterpreter:
                     raise InterpretationError(
                         "CAPABILITY_UNAVAILABLE",
                         f"{module_name} 不提供 {name}",
-                        int(statement.get("line") or 0),
+                        line,
                     ) from exc
             return
         for alias in names:
             full = str(alias.get("name") or "")
+            if not full:
+                continue
             root = full.split(".")[0]
-            module = self._require_module(full, int(statement.get("line") or 0))
             bound = str(alias.get("as") or root)
-            if "." in full:
-                resolved: Any = module
-                for part in full.split(".")[1:]:
-                    resolved = getattr(resolved, part)
-                local[bound] = resolved
+            # ``import a.b`` binds the root package; ``import a.b as c`` and
+            # ``from a.b import c`` resolve the dotted module itself.
+            if "." in full and alias.get("as"):
+                local[bound] = self.bindings.resolve_module(full)
             else:
-                local[bound] = module
+                local[bound] = self.bindings.resolve_module(root)
 
     def _require_module(self, module_name: str, line: int) -> Any:
-        root = str(module_name or "").split(".")[0]
-        module = self.bindings.modules.get(root)
-        if module is None:
-            raise InterpretationError(
-                "CAPABILITY_UNAVAILABLE",
-                f"不可用的能力模块 {module_name}",
-                line,
-            )
-        return module
+        return self.bindings.resolve_module(module_name)
 
     def _assign(self, target: Mapping[str, Any], value: Any, local: Dict[str, Any]) -> None:
         op = (target or {}).get("op")
         if op == "name_target":
-            local[str(target.get("id"))] = value
+            name = str(target.get("id"))
+            if isinstance(local, Scope):
+                local.set(name, value)
+            else:
+                local[name] = value
             return
         if op == "attr_target":
             owner = self._eval(target.get("value"), local)
@@ -404,24 +666,42 @@ class FlowInterpreter:
             return
         if op == "tuple_target":
             items = list(target.get("items") or [])
+            star_index = int(target.get("star_index") or -1)
             try:
                 values = list(value)
             except TypeError as exc:
                 raise InterpretationError("MCS-FLOW-001", f"无法解包赋值: {exc}") from exc
-            if len(values) != len(items):
+            if star_index < 0:
+                if len(values) != len(items):
+                    raise InterpretationError(
+                        "MCS-FLOW-001",
+                        f"解包数量不匹配: 期望 {len(items)}，实际 {len(values)}",
+                    )
+                for item, item_value in zip(items, values):
+                    self._assign(item, item_value, local)
+                return
+            tail = len(items) - star_index - 1
+            if len(values) < star_index + tail:
                 raise InterpretationError(
                     "MCS-FLOW-001",
-                    f"解包数量不匹配: 期望 {len(items)}，实际 {len(values)}",
+                    f"解包数量不足: 至少 {star_index + tail}，实际 {len(values)}",
                 )
-            for item, item_value in zip(items, values):
-                self._assign(item, item_value, local)
+            for index in range(star_index):
+                self._assign(items[index], values[index], local)
+            self._assign(items[star_index], values[star_index:len(values) - tail], local)
+            for offset in range(tail):
+                self._assign(items[star_index + 1 + offset], values[len(values) - tail + offset], local)
             return
         raise InterpretationError("MCS-FLOW-001", f"不支持的赋值目标 {op}")
 
     def _delete_target(self, target: Mapping[str, Any], local: Dict[str, Any]) -> None:
         op = (target or {}).get("op")
         if op == "name_target":
-            local.pop(str(target.get("id")), None)
+            name = str(target.get("id"))
+            if isinstance(local, Scope):
+                local.pop(name)
+            else:
+                local.pop(name, None)
             return
         if op == "attr_target":
             owner = self._eval(target.get("value"), local)
@@ -447,12 +727,13 @@ class FlowInterpreter:
         op = (target or {}).get("op")
         if op == "name_target":
             name = str(target.get("id"))
-            if name in local:
-                return local[name]
             try:
-                return self.bindings.resolve(name)
+                return self.bindings.resolve(name, local)
             except InterpretationError:
-                local[name] = None
+                if isinstance(local, Scope):
+                    local.set(name, None)
+                else:
+                    local[name] = None
                 return None
         if op == "attr_target":
             return self._get_attribute(self._eval(target.get("value"), local), str(target.get("name")))
@@ -466,8 +747,22 @@ class FlowInterpreter:
             return None
         line = int(node.get("line") or 0)
         op = node.get("op")
+        if line:
+            self.current_line = line
+        self.current_op = str(op or self.current_op)
         if op == "const":
             return node.get("value")
+        if op == "bytes":
+            return bytes.fromhex(str(node.get("hex") or ""))
+        if op == "lambda":
+            params: List[tuple[str, Any]] = []
+            for param in node.get("params") or []:
+                default = _MISSING
+                if param.get("default") is not None:
+                    default = self._eval(param.get("default"), local)
+                params.append((str(param.get("name")), default))
+            closure = _Closure(self, params, node.get("body"), local, line)
+            return closure
         if op == "name":
             try:
                 return self.bindings.resolve(str(node.get("id")), local)
@@ -630,7 +925,7 @@ class FlowInterpreter:
         kind = str(node.get("kind") or "list")
         results: List[Any] = []
         dict_results: Dict[Any, Any] = {}
-        scope = dict(local)
+        scope = Scope({}, parent=local)
         clauses = list(node.get("clauses") or [])
 
         def walk(index: int) -> None:

@@ -71,3 +71,49 @@ test("BrowserRenderSDK: legacy snake_case SVG content also replaces the default 
   sdk.destroy();
   container.remove();
 });
+
+test("BrowserRenderSDK: SVG icons can be used as clickable buttons", async () => {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const calls: string[] = [];
+
+  const sdk = new BrowserRenderSDK({
+    contractVersion: "2.0.0",
+    compatibilityProfileName: "strict",
+    enableLocalExpressionEvaluation: true,
+    renderAdapterType: "dom",
+    serviceBridgeAdapter: {
+      async call(request) {
+        calls.push(request.methodName);
+        return { isSuccess: true, returnData: {}, fallbackActionList: [] };
+      },
+    },
+  });
+  await sdk.loadSource({
+    mclSourceText: JSON.stringify({
+      node_id: "root",
+      node_type: "container",
+      children: [
+        {
+          node_id: "action_icon",
+          node_type: "component",
+          component_name: "svg",
+          attributes: { id: "action_icon", class: "icon-btn" },
+          events: { onClick: "open_detail" },
+          svgContent: '<svg viewBox="0 0 24 24"><path d="M5 12l4 4L19 6"/></svg>',
+        },
+      ],
+    }),
+    pageNamespace: "mcl-test",
+  });
+  await sdk.mountToContainer(container);
+
+  const icon = container.querySelector("svg");
+  assert.ok(icon, "compiled SVG markup should be mounted");
+  icon!.dispatchEvent(new Event("click", { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(calls, ["open_detail"]);
+
+  sdk.destroy();
+  container.remove();
+});

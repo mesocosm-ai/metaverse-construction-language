@@ -107,3 +107,60 @@ MCL_PROFILE=1 python sdk/bench/runtime_bench.py --iterations 10
 - 解释器不支持的语法在 `compat` 下走旧执行器，不会「半结构化」执行；同一个
   方法要么全程解释、要么全程 `exec`。
 - `lambda` 与 `with` 在 `strict` 下是编译错误；需要时先迁移或留在 `compat`。
+
+## 7. 2.2.0 升级：语义 v2、能力端口与 lowering
+
+### 7.1 行为差异
+
+| 项目 | 2.1.0 | 2.2.0 | 影响 |
+| :--- | :--- | :--- | :--- |
+| `lambda` | 编译期不支持 | 支持（位置参数/默认值） | sample-docs / sample-research 的 `sorted(key=...)` 方法转为结构化 |
+| `ord`/`chr` 等 | 不支持 | 支持 | `_col_index` 转为结构化 |
+| 同步 `with` | 不支持 | 支持 | 端口句柄/façade 的标准写法 |
+| 动态 `exec`/`eval`/`compile` | 普通未定义名 | `MCS-FLOW-004` | 诊断更明确 |
+| 预算/超时/取消 | `InterpretationError` | `ExecutionControlError`（不可被 `except Exception` 吞） | 业务异常处理更安全 |
+| 契约版本 | 2.1.0 | 2.2.0（继续接受 2.0.0/2.1.0） | 增量字段，不改既有语义 |
+| 引擎 | 仅树遍历 | 树遍历（默认）/编译闭包（`MCL_EXEC_ENGINE=compiled`） | 默认不变 |
+
+### 7.2 覆盖（2026-12-08 实测，5 个业务 Space + sample-lab）
+
+```sh
+PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spaces
+PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spaces --compat-imports
+```
+
+| Space | 默认 structured / total | lowering-on structured / total |
+| :--- | ---: | ---: |
+| sample-chat | 17/17 | 17/17 |
+| calculator | 28/28 | 28/28 |
+| sample-board | 171/175 | 175/175 |
+| sample-docs | 94/102 | 100/102 |
+| sample-research | 206/208 | 207/208 |
+| sample-lab | 43/43 | 43/43 |
+
+剩余不可支持项（lowering-on）：`_docx_to_markdown`（python-docx API，需宿主
+documents 适配器）、`_pdf_to_text`（pypdf/PyPDF2/fitz，需宿主适配器）、
+`sync_gsc_now`（通用 subprocess/sys/tempfile，需改用声明式 `tasks` 端口）。
+
+### 7.3 启用 lowering（验证用，默认关闭）
+
+```sh
+MCL_CAP_COMPAT_IMPORTS=1 \
+MCL_CAP_FILES_ROOTS="$HOME/mcl-spaces,$PWD" \
+MCL_CAP_HTTP_HOSTS="api.example.com" \
+scripts/mcl-reference-host.sh restart
+
+# 查看端口配置与审计
+curl -s http://127.0.0.1:8765/api/internal/mcl/capabilities | head -c 800
+```
+
+关掉 `MCL_CAP_COMPAT_IMPORTS`（或设 0）并重启即回到默认行为；Space 源码无需
+改动。不要在没有文件/网络白名单的机器上打开 lowering，否则对应方法会以
+`CAPABILITY_DENIED` / `CAPABILITY_UNAVAILABLE` 失败（这是稳定、可观测的失败，
+不是静默降级）。
+
+### 7.4 回退
+
+- 任何 Space：`SPACE.md` 的 `runtime: legacy`，或宿主 `MCL_RUNTIME_MODE=legacy`。
+- 只回退 lowering：`MCL_CAP_COMPAT_IMPORTS=0` + 重启宿主。
+- 只回退执行器：`MCL_EXEC_ENGINE=tree`（2.2.0 默认即 tree）。

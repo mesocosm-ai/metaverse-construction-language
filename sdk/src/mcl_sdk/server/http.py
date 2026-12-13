@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from .runtime import ReferenceRuntime, _dump
 from .spaces import ReferenceSpace, ReferenceSpaces
+from ..infrastructure.capabilities import CapabilityRuntime
 from ..domain.contract.events import normalize_event_binding
 from ..domain.contract.pages import PageRouteError, normalize_route
 from ..domain.contract.skill import agent_session_result
@@ -160,9 +161,13 @@ def _persist_space_response(host, space, response: Dict[str, Any]) -> None:
 
 
 class ReferenceHost:
-    def __init__(self, spaces_root: str, token: str = "") -> None:
+    def __init__(self, spaces_root: str, token: str = "", capabilities: Any = None) -> None:
         self.spaces = ReferenceSpaces(spaces_root)
-        self.runtime = ReferenceRuntime()
+        capability_runtime = capabilities if capabilities is not None else CapabilityRuntime.from_env(
+            {**dict(os.environ), "MCL_CAP_BASE_DIR": str(self.spaces.root)},
+            spaces_root=str(self.spaces.root),
+        )
+        self.runtime = ReferenceRuntime(capabilities=capability_runtime)
         # The reference host has no in-process agent runtime. Forward
         # trigger_agent_session to the loopback agent gateway published by
         # the host MCL plugin; without one, keep the explicit unavailable error.
@@ -198,6 +203,9 @@ class ReferenceHost:
             "model_id": getattr(request, "model_id", ""),
             "mode": getattr(request, "mode", "return_content"),
             "cwd": "",
+            # The plugin uses this to start the session in the workspace of
+            # the host session that triggered the MCS call.
+            "initiator_session_id": str((context or {}).get("initiator_session_id") or ""),
         }
         space_id = str((context or {}).get("space_id") or "")
         space = self.spaces.get(space_id) if space_id else None
@@ -393,6 +401,7 @@ class ReferenceHost:
             route=route,
             route_query=route_query,
             namespace="page" if is_page_method else "service",
+            initiator_session_id=str(body.get("initiatorSessionId") or body.get("initiator_session_id") or ""),
         )
         _persist_space_response(self, space, response)
         try:
@@ -544,6 +553,17 @@ def make_handler(host: ReferenceHost):
             if path == "/api/space/spaces":
                 self._send(200, {"spaces": _spaces_payload(host)})
                 return
+            if path == "/api/internal/mcl/capabilities":
+                runtime = host.runtime
+                payload = {
+                    "ok": True,
+                    "compat_imports": bool(getattr(runtime, "compat_imports", False)),
+                    "engine": str(getattr(runtime.executor, "engine", "tree") or "tree"),
+                }
+                if runtime.capabilities is not None:
+                    payload.update(runtime.capabilities.status())
+                self._send(200, payload)
+                return
             parts = path.split("/")
             # /api/space/spaces/{id}/context|runtime/start
             if len(parts) >= 6 and parts[1:4] == ["api", "space", "spaces"]:
@@ -603,6 +623,7 @@ def make_handler(host: ReferenceHost):
                         # service calls; `auto` resolves page first, then
                         # service, without falling back across the route.
                         namespace="auto",
+                        initiator_session_id=str(body.get("initiatorSessionId") or body.get("initiator_session_id") or ""),
                     )
                     # Read-only methods never rewrite data.json; dirty methods
                     # persist only their patch.
@@ -636,6 +657,7 @@ def make_handler(host: ReferenceHost):
                         route=str(body.get("route") or body.get("pagePath") or "/"),
                         route_query=dict(body.get("pageQuery") or {}),
                         namespace="auto",
+                        initiator_session_id=str(body.get("initiatorSessionId") or body.get("initiator_session_id") or ""),
                     )
                     _persist_space_response(host, space, response)
                     for index, event in enumerate(events, start=1):

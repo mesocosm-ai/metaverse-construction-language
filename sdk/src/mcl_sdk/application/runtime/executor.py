@@ -14,7 +14,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from threading import RLock, Thread
 from types import SimpleNamespace
-from typing import Callable, Dict, Any, Iterable, List, Optional, Set
+from typing import Callable, Dict, Any, Iterable, List, Mapping, Optional, Set
 from mcl_sdk.model import BaseModel, Field
 from ...domain.contract.fallback import FallbackAction, FallbackStage, FallbackCategory, FallbackImpactScope
 from ...domain.contract.error import ServiceErrorObject, ErrorCategory
@@ -31,7 +31,14 @@ from ...domain.contract.data import (
 )
 from ...domain.contract.pages import PageRouteError, normalize_route, resolve_navigation_target
 from .datastore import DataStorePort, DbFacade
-from .interpreter import Bindings, ExecutionBudget, FlowInterpreter, InterpretationError
+from .compiled import CompiledFlowInterpreter, compile_program
+from .interpreter import (
+    Bindings,
+    ExecutionBudget,
+    ExecutionControlError,
+    FlowInterpreter,
+    InterpretationError,
+)
 from ...domain.contract.skill import (
     AgentSessionInvocationPayload,
     McpInvocationPayload,
@@ -57,6 +64,45 @@ def _env_int(name: str, default: int) -> int:
         return int(os.getenv(name, str(default)) or default)
     except (TypeError, ValueError):
         return default
+
+
+def _bounded_json_size(value: Any, limit: int) -> int:
+    """Approximate the JSON size of a return value/patch and short-circuit.
+
+    The runtime only needs a bound, not an exact serialization: walking plain
+    containers and summing string/bytes/primitive sizes is enough to reject a
+    pathological return before it is serialized again and written to the wire.
+    """
+
+    if limit <= 0:
+        return 0
+    total = 0
+    stack: List[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, bool):
+            total += 5
+        elif isinstance(item, (int, float)):
+            total += 24
+        elif isinstance(item, str):
+            total += len(item) + 2
+        elif isinstance(item, (bytes, bytearray)):
+            total += (len(item) * 4 // 3) + 2
+        elif isinstance(item, Mapping):
+            total += 2
+            for key, child in item.items():
+                total += 2
+                if isinstance(key, str):
+                    total += len(key) + 2
+                stack.append(child)
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            total += 2
+            stack.extend(item)
+        else:
+            total += 64
+        if total > limit:
+            return total
+    return total
 
 
 class _ServiceBridge:
@@ -223,6 +269,9 @@ class ExecuteResponse(BaseModel):
     route: str = "/"
     execution_mode: str = "legacy"
     legacy_reason: str = ""
+    # Concrete structured engine (``compiled`` / ``tree``); ``legacy`` for the
+    # old executor.  Additive so old callers keep working.
+    engine: str = "legacy"
     timings: Dict[str, Any] = Field(default_factory=dict)
     # Full document. Only populated when the caller asks for it (bootstrap,
     # explicit refresh); the per-invoke path uses ``space_data_patch`` instead.
@@ -1028,6 +1077,9 @@ class MCSExecutionRuntime:
         skill_executor: Optional[Callable[[SkillInvocationPayload, Dict[str, Any]], Dict[str, Any]]] = None,
         mcp_executor: Optional[Callable[[McpInvocationPayload, Dict[str, Any]], Dict[str, Any]]] = None,
         agent_session_executor: Optional[Callable[[AgentSessionInvocationPayload, Dict[str, Any]], Dict[str, Any]]] = None,
+        capabilities: Any = None,
+        engine: Optional[str] = None,
+        compat_imports: Optional[bool] = None,
     ):
         self.fallback_manager = fallback_manager
         self.snapshot_repo = snapshot_repo
@@ -1037,18 +1089,36 @@ class MCSExecutionRuntime:
         self.skill_executor = skill_executor or self._unsupported_skill_executor
         self.mcp_executor = mcp_executor or self._unsupported_mcp_executor
         self.agent_session_executor = agent_session_executor or self._unsupported_agent_session_executor
+        # Host capability ports (``None`` = unconfigured: every port fails with
+        # CAPABILITY_UNAVAILABLE).  Built by the host from MCL_CAP_* env vars.
+        self.capabilities = capabilities
+        self.compat_imports = (
+            bool(compat_imports)
+            if compat_imports is not None
+            else str(os.getenv("MCL_CAP_COMPAT_IMPORTS", "0")).strip().lower() in {"1", "true", "yes", "on"}
+        )
+        # Structured execution engine: ``compiled`` (closure program) or
+        # ``tree`` (the reference interpreter).  Resolved per invoke so tests
+        # and the benchmark can switch without rebuilding the runtime.
+        self.engine = str(engine or os.getenv("MCL_EXEC_ENGINE", "tree") or "tree").strip().lower()
+        self._last_engine = "legacy"
+        self._last_flow_compile_ms = 0.0
         # 缓存区：所有读写均在 self._lock 内完成（RLock 可重入，嵌套 call_mcs 安全）
         self._lock = RLock()
         self._method_index_cache: Dict[str, Dict[str, Any]] = {}
         self._namespace_methods_cache: Dict[tuple, Dict[str, Any]] = {}
         self._compile_cache: "OrderedDict[str, Any]" = OrderedDict()
         self._compile_cache_max = 256
+        self._flow_program_cache: "OrderedDict[str, Any]" = OrderedDict()
+        self._flow_program_cache_max = 512
         self._view_registry_cache: "OrderedDict[tuple, Dict[str, _ViewComponentHandle]]" = OrderedDict()
         self._view_registry_cache_max = 128
         self._cache_stats: Dict[str, int] = {
             "compile_hits": 0,
             "compile_misses": 0,
             "method_index_hits": 0,
+            "flow_program_hits": 0,
+            "flow_program_misses": 0,
             "view_registry_hits": 0,
             "view_registry_misses": 0,
         }
@@ -1166,6 +1236,22 @@ class MCSExecutionRuntime:
             self._namespace_methods_cache[cache_key] = result
         return result
 
+    def invalidate_method_cache(self, snapshot_id: str) -> None:
+        """Drop every cached method index for one snapshot.
+
+        Hosts that merge a routed page's methods into a shared Space snapshot
+        (instead of saving a page-specific snapshot) mutate the snapshot in
+        place, so both the namespace index and the per-route callable table
+        must be rebuilt on the next lookup.
+        """
+        identifier = str(snapshot_id or "")
+        if not identifier:
+            return
+        with self._lock:
+            self._method_index_cache.pop(identifier, None)
+            for key in [item for item in self._namespace_methods_cache if item[0] == identifier]:
+                self._namespace_methods_cache.pop(key, None)
+
     def _method_exists_in_other_namespace(
         self,
         snapshot,
@@ -1181,6 +1267,35 @@ class MCSExecutionRuntime:
         if self._find_method_ir(snapshot, method_name, other, route) is not None:
             return other
         return None
+
+    def _get_flow_program(self, structured_ir: Optional[Dict[str, Any]]) -> Any:
+        """Compile the closed IR into closures once per distinct method body.
+
+        The key is the IR content, not the snapshot id: recompiling a Space
+        produces the same body and reuses the program, while a source edit
+        naturally misses.  The cache is bounded so a long-lived host cannot
+        accumulate programs for arbitrary historical snapshots.
+        """
+
+        if not structured_ir:
+            raise InterpretationError("MCS-FLOW-001", "方法没有结构化执行 IR")
+        key = hashlib.sha1(
+            json.dumps(structured_ir, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+        ).hexdigest()
+        with self._lock:
+            cached = self._flow_program_cache.get(key)
+            if cached is not None:
+                self._flow_program_cache.move_to_end(key)
+                self._cache_stats["flow_program_hits"] += 1
+                return cached
+        program = compile_program(structured_ir)
+        with self._lock:
+            self._flow_program_cache[key] = program
+            self._flow_program_cache.move_to_end(key)
+            while len(self._flow_program_cache) > self._flow_program_cache_max:
+                self._flow_program_cache.popitem(last=False)
+            self._cache_stats["flow_program_misses"] += 1
+        return program
 
     def _get_compiled_method(self, wrapped_code: str) -> Any:
         """编译缓存：sha1(重写后代码) 为键的有界 LRU，避免高频/嵌套调用重复 exec 编译。"""
@@ -1214,7 +1329,13 @@ class MCSExecutionRuntime:
         if not isinstance(component_context_map, dict):
             component_context_map = {}
         fingerprint = self._stable_json_fingerprint(component_context_map)
-        cache_key = (snapshot_id, fingerprint)
+        # A host may execute a routed page method against a shared Space
+        # snapshot; the method's components then live in that page's artifact.
+        # The cache key must include it so two routed pages with the same
+        # component ids never share a registry.
+        page_view = execution_context.get("page_view_snapshot") if execution_context else None
+        page_view_key = getattr(page_view, "snapshot_id", "") if page_view is not None else ""
+        cache_key = (snapshot_id, fingerprint, str(page_view_key or ""))
         if snapshot_id:
             with self._lock:
                 cached = self._view_registry_cache.get(cache_key)
@@ -1343,7 +1464,7 @@ class MCSExecutionRuntime:
                 namespace=namespace,
                 route=page_route,
             )
-        except InterpretationError as e:
+        except (InterpretationError, ExecutionControlError) as e:
             return ExecuteResponse(
                 is_success=False,
                 structured_error=ServiceErrorObject(
@@ -1353,6 +1474,7 @@ class MCSExecutionRuntime:
                     is_retryable=e.code in {"EXECUTION_TIMEOUT"},
                     suggested_action="Check the method body and the runtime budget",
                     request_trace_id=trace_id,
+                    details={"traceback": list(getattr(e, "frames", []) or [])},
                 ),
                 namespace=namespace,
                 route=page_route,
@@ -1416,6 +1538,7 @@ class MCSExecutionRuntime:
             route=outcome.route or page_route,
             execution_mode=outcome.execution_mode,
             legacy_reason=outcome.legacy_reason,
+            engine=str((outcome.timings or {}).get("engine") or "legacy"),
             timings=dict(outcome.timings or {}),
             fallback_actions=fallback_actions,
         )
@@ -1654,6 +1777,7 @@ class MCSExecutionRuntime:
                 "execution_lock_key": execution_context.get("execution_lock_key"),
                 "model_config_id": execution_context.get("model_config_id") or "",
                 "task_id": execution_context.get("task_id") or "",
+                "initiator_session_id": execution_context.get("initiator_session_id") or "",
                 "_pending_space_data": self_obj.data.to_plain_dict(),
                 "_pending_space_data_dirty": self_obj.data.is_dirty,
             }
@@ -1699,25 +1823,52 @@ class MCSExecutionRuntime:
             )
 
         run_started = time.perf_counter()
-        if execution_mode == ExecutionMode.STRUCTURED.value and method_ir.structured_ir:
-            result = self._run_structured(
-                method_ir,
-                args,
-                self_obj,
-                request_ctx,
-                call_mcs,
-                budget,
-            )
-        else:
-            result = self._run_legacy(
-                method_ir,
-                args,
-                self_obj,
-                request_ctx,
-                call_mcs,
-                current_methods,
-            )
+        self._last_engine = "legacy"
+        self._last_flow_compile_ms = 0.0
+        try:
+            if execution_mode == ExecutionMode.STRUCTURED.value and method_ir.structured_ir:
+                result = self._run_structured(
+                    method_ir,
+                    args,
+                    self_obj,
+                    request_ctx,
+                    call_mcs,
+                    budget,
+                    invocation_context={
+                        **request_ctx_payload,
+                        "method_name": method_name,
+                        "namespace": namespace,
+                    },
+                )
+            else:
+                result = self._run_legacy(
+                    method_ir,
+                    args,
+                    self_obj,
+                    request_ctx,
+                    call_mcs,
+                    current_methods,
+                )
+        except (InterpretationError, ExecutionControlError) as exc:
+            frame = {
+                "namespace": namespace,
+                "method": method_name,
+                "line": int(getattr(exc, "line", 0) or 0),
+                "op": "",
+            }
+            frames = list(getattr(exc, "frames", []) or [])
+            if not frames or frames[0].get("method") != method_name:
+                exc.frames = [frame] + frames
+            raise
         method_run_ms = round((time.perf_counter() - run_started) * 1000.0, 3)
+        engine_used = str(getattr(self, "_last_engine", "legacy") or "legacy")
+        flow_compile_ms = float(getattr(self, "_last_flow_compile_ms", 0.0) or 0.0)
+        max_result_bytes = _env_int("MCL_EXEC_MAX_RESULT_BYTES", 8_000_000)
+        if max_result_bytes > 0 and _bounded_json_size(result, max_result_bytes) > max_result_bytes:
+            raise InterpretationError(
+                "RESULT_TOO_LARGE",
+                f"方法返回值超过上限 {max_result_bytes} 字节",
+            )
 
         is_nested = budget.depth > 0
         if is_nested and not shared:
@@ -1753,6 +1904,14 @@ class MCSExecutionRuntime:
                 allowed = set(overlay_keys)
                 state_patch = {key: value for key, value in state_patch.items() if key in allowed}
                 state_removed = [key for key in state_removed if key in allowed]
+        max_patch_bytes = _env_int("MCL_EXEC_MAX_PATCH_BYTES", 8_000_000)
+        if max_patch_bytes > 0:
+            patch_size = _bounded_json_size(state_patch, max_patch_bytes) + _bounded_json_size(changes.changed, max_patch_bytes)
+            if patch_size > max_patch_bytes:
+                raise InterpretationError(
+                    "STATE_PATCH_TOO_LARGE",
+                    f"状态补丁超过上限 {max_patch_bytes} 字节",
+                )
         return _SpaceDataOutcome(
             state=updated_state,
             result=result,
@@ -1770,6 +1929,9 @@ class MCSExecutionRuntime:
             timings={
                 "method_run_ms": method_run_ms,
                 "interpreter_steps": int(getattr(budget, "steps", 0) or 0),
+                "io_calls": int(getattr(budget, "io_calls", 0) or 0),
+                "engine": engine_used,
+                "flow_compile_ms": flow_compile_ms,
             },
         )
 
@@ -1781,7 +1943,25 @@ class MCSExecutionRuntime:
         request_ctx: Any,
         call_mcs: Callable[..., Any],
         budget: ExecutionBudget,
+        invocation_context: Optional[Dict[str, Any]] = None,
     ) -> Any:
+        started = time.perf_counter()
+        capability_bindings: Dict[str, Any] = {}
+        facade_modules: Dict[str, Any] = {}
+        extra_builtins: Dict[str, Any] = {}
+        extra_exceptions: Dict[str, Any] = {}
+        if self.capabilities is not None:
+            invocation = self.capabilities.invocation(
+                budget,
+                invocation_context or {},
+                compat_imports=self.compat_imports,
+            )
+            capability_bindings = dict(invocation.bindings or {})
+            facade_modules = dict(invocation.facade_modules or {})
+            extra_builtins = dict(invocation.extra_builtins or {})
+            extra_exceptions = dict(invocation.extra_exceptions or {})
+        modules = _capability_modules()
+        modules.update(facade_modules)
         bindings = Bindings(
             globals={
                 "self": self_obj,
@@ -1789,12 +1969,36 @@ class MCSExecutionRuntime:
                 "ctx": request_ctx,
                 "mcs": _ServiceBridge(call_mcs, self_obj),
             },
-            modules=_capability_modules(),
+            modules=modules,
+            capabilities=capability_bindings,
+            extra_builtins=extra_builtins,
+            extra_exceptions=extra_exceptions,
             run_awaitable=run_awaitable,
         )
-        interpreter = FlowInterpreter(bindings, budget)
         inputs = {name: None for name in (method_ir.input_contract or {})}
         inputs.update(args or {})
+        engine = str(self.engine or "compiled").strip().lower()
+        if engine == "tree":
+            interpreter: Any = FlowInterpreter(
+                bindings,
+                budget,
+                method_name=str(method_ir.method_name or ""),
+                namespace=str(method_ir.namespace or ""),
+            )
+            self._last_engine = "tree"
+            self._last_flow_compile_ms = 0.0
+            return interpreter.run(method_ir.structured_ir or {}, inputs)
+
+        program = self._get_flow_program(method_ir.structured_ir)
+        self._last_engine = "compiled"
+        self._last_flow_compile_ms = round((time.perf_counter() - started) * 1000.0, 3)
+        interpreter = CompiledFlowInterpreter(
+            bindings,
+            budget,
+            method_name=str(method_ir.method_name or ""),
+            namespace=str(method_ir.namespace or ""),
+            program=program,
+        )
         return interpreter.run(method_ir.structured_ir or {}, inputs)
 
     def _run_legacy(
@@ -1813,6 +2017,12 @@ class MCSExecutionRuntime:
         compiled_method = self._get_compiled_method(wrapped_code)
         exec_globals = {
             "__mcs_call__": call_mcs,
+            # Host bridges rewritten by ``_rewrite_service_calls`` must be
+            # callable from legacy methods too, not only from the structured
+            # interpreter bindings.
+            "__mcs_execute_skill__": self_obj.execute_skill,
+            "__mcs_call_mcp__": self_obj.call_mcp,
+            "__mcs_trigger_agent_session__": self_obj.trigger_agent_session,
             "float": float,
             "int": int,
             "str": str,
@@ -2085,27 +2295,38 @@ class MCSExecutionRuntime:
         component_context_map = execution_context.get("component_context_map", {}) if execution_context else {}
         if not isinstance(component_context_map, dict):
             component_context_map = {}
-        render_artifacts = getattr(snapshot, "render_artifacts", None)
-        view_ir_root = getattr(render_artifacts, "view_ir_root", None) if render_artifacts else None
-        if view_ir_root:
-            self._register_view_ir_nodes(view_ir_root, registry, state_ref, component_context_map)
+        sources: List[Any] = []
+        page_view = execution_context.get("page_view_snapshot") if execution_context else None
+        if page_view is not None:
+            # A routed page method runs against the shared Space snapshot so it
+            # can call MCS methods and see the same data, but its components
+            # belong to the page artifact. Prefer that view, then fall back.
+            sources.append(page_view)
+        sources.append(snapshot)
+        for source in sources:
+            render_artifacts = getattr(source, "render_artifacts", None)
+            view_ir_root = getattr(render_artifacts, "view_ir_root", None) if render_artifacts else None
+            if view_ir_root:
+                self._register_view_ir_nodes(view_ir_root, registry, state_ref, component_context_map)
+                if registry:
+                    return registry
+
+            ir_root = getattr(source, "ir_node", None)
+            if ir_root:
+                self._register_ir_nodes(ir_root, registry, state_ref, component_context_map)
+                if registry:
+                    return registry
+
+            ast_root = getattr(source, "ast_node", None)
+            if not ast_root:
+                continue
+            view_node = next((child for child in ast_root.children if child.node_type == "view"), None)
+            if not view_node:
+                continue
+
+            self._register_ast_nodes(view_node, registry, state_ref, component_context_map)
             if registry:
                 return registry
-
-        ir_root = getattr(snapshot, "ir_node", None)
-        if ir_root:
-            self._register_ir_nodes(ir_root, registry, state_ref, component_context_map)
-            if registry:
-                return registry
-
-        ast_root = getattr(snapshot, "ast_node", None)
-        if not ast_root:
-            return {}
-        view_node = next((child for child in ast_root.children if child.node_type == "view"), None)
-        if not view_node:
-            return {}
-
-        self._register_ast_nodes(view_node, registry, state_ref, component_context_map)
         return registry
 
     def _register_view_ir_nodes(

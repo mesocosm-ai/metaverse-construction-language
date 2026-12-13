@@ -9,6 +9,7 @@ import pytest
 from mcl_sdk.application.runtime.interpreter import (
     Bindings,
     ExecutionBudget,
+    ExecutionControlError,
     FlowInterpreter,
     InterpretationError,
 )
@@ -255,20 +256,42 @@ def test_dunder_attribute_access_is_rejected():
 
 def test_unsupported_statements_are_reported():
     for code in (
-        "return lambda: 1",
         "def inner():\n    return 1\nreturn inner()",
         "yield 1",
         "match 1:\n    case 1:\n        return 1",
+        "class C:\n    pass",
+        "exec('1+1')",
+        "eval('1+1')",
+        "compile('1+1', '<x>', 'eval')",
     ):
         result = compile_flow(code, inputs={})
         assert not result.supported, code
-        assert any(reason["code"] == "MCS-FLOW-001" for reason in result.reasons)
+        assert any(reason["code"] in {"MCS-FLOW-001", "MCS-FLOW-004"} for reason in result.reasons)
+
+
+def test_lambda_and_with_are_supported():
+    lambda_ir = compile_flow("items = [{'n': 2}, {'n': 1}]\nitems.sort(key=lambda item: item['n'])\nreturn items", inputs={})
+    assert lambda_ir.supported, lambda_ir.reasons
+    value = FlowInterpreter(Bindings(globals={})).run(lambda_ir.ir, {})
+    assert value == [{"n": 1}, {"n": 2}]
+
+    class Manager:
+        def __enter__(self):
+            return "value"
+
+        def __exit__(self, *exc):
+            return False
+
+    with_ir = compile_flow("with mgr as value:\n    return value", inputs={"mgr": None})
+    assert with_ir.supported, with_ir.reasons
+    assert FlowInterpreter(Bindings(globals={"mgr": Manager()})).run(with_ir.ir, {}) == "value"
+    assert compile_flow("with mgr as value:\n    return value", inputs={"mgr": None}).supported
 
 
 def test_step_budget_and_timeout():
     ir = compile_flow("index = 0\nwhile index < 1000:\n    index = index + 1\nreturn index", inputs={})
     assert ir.supported
-    with pytest.raises(InterpretationError) as budget_error:
+    with pytest.raises(ExecutionControlError) as budget_error:
         FlowInterpreter(Bindings(globals={}), ExecutionBudget(max_steps=10)).run(ir.ir, {})
     assert budget_error.value.code == "EXECUTION_BUDGET_EXCEEDED"
 
@@ -278,7 +301,7 @@ def test_step_budget_and_timeout():
         ticks["now"] += 0.01
         return ticks["now"]
 
-    with pytest.raises(InterpretationError) as timeout_error:
+    with pytest.raises(ExecutionControlError) as timeout_error:
         FlowInterpreter(
             Bindings(globals={}),
             ExecutionBudget(deadline_ms=1, time_source=clock),
@@ -294,7 +317,7 @@ def test_cancellation_is_honoured():
         def is_set(self) -> bool:
             return True
 
-    with pytest.raises(InterpretationError) as error:
+    with pytest.raises(ExecutionControlError) as error:
         FlowInterpreter(
             Bindings(globals={}),
             ExecutionBudget(cancel_event=Cancelled()),

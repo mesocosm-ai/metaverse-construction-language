@@ -52,8 +52,8 @@ class PageArtifact(BaseModel):
     title: str = ""
     size_bytes: int = 0
 
-    def cache_key(self, contract_version: str) -> Tuple[str, str, str]:
-        return (contract_version, self.route, self.source_hash)
+    def cache_key(self, contract_version: str, runtime_mode: str = "legacy") -> Tuple[str, str, str, str]:
+        return (contract_version, str(runtime_mode or "legacy"), self.route, self.source_hash)
 
 
 class PageArtifactSet(BaseModel):
@@ -67,15 +67,15 @@ class PageArtifactSet(BaseModel):
 
 
 class PageArtifactCache:
-    """Bounded LRU keyed by ``(contract_version, route, source_hash)``."""
+    """Bounded LRU keyed by ``(contract_version, runtime_mode, route, source_hash)``."""
 
     def __init__(self, max_entries: int = DEFAULT_ARTIFACT_CACHE_SIZE) -> None:
-        self._entries: "OrderedDict[Tuple[str, str, str], PageArtifact]" = OrderedDict()
+        self._entries: "OrderedDict[Tuple[str, str, str, str], PageArtifact]" = OrderedDict()
         self._max_entries = max(1, int(max_entries))
         self.hits = 0
         self.misses = 0
 
-    def get(self, key: Tuple[str, str, str]) -> Optional[PageArtifact]:
+    def get(self, key: Tuple[str, str, str, str]) -> Optional[PageArtifact]:
         artifact = self._entries.get(key)
         if artifact is None:
             self.misses += 1
@@ -84,8 +84,8 @@ class PageArtifactCache:
         self.hits += 1
         return artifact
 
-    def put(self, artifact: PageArtifact, contract_version: str) -> PageArtifact:
-        key = artifact.cache_key(contract_version)
+    def put(self, artifact: PageArtifact, contract_version: str, runtime_mode: str = "legacy") -> PageArtifact:
+        key = artifact.cache_key(contract_version, runtime_mode)
         self._entries[key] = artifact
         self._entries.move_to_end(key)
         while len(self._entries) > self._max_entries:
@@ -136,10 +136,10 @@ class PageArtifactCompiler:
         # The compile snapshot is kept for the page's script methods (the
         # runtime must register them to invoke page-local methods). It shares
         # the artifact cache budget.
-        self._snapshots: "OrderedDict[Tuple[str, str, str], Any]" = OrderedDict()
+        self._snapshots: "OrderedDict[Tuple[str, str, str, str], Any]" = OrderedDict()
 
-    def snapshot_for(self, artifact: PageArtifact, contract_version: str) -> Any:
-        return self._snapshots.get(artifact.cache_key(contract_version))
+    def snapshot_for(self, artifact: PageArtifact, contract_version: str, runtime_mode: str = "legacy") -> Any:
+        return self._snapshots.get(artifact.cache_key(contract_version, runtime_mode))
 
     def _remember_snapshot(self, key: Tuple[str, str, str], snapshot: Any) -> None:
         self._snapshots[key] = snapshot
@@ -159,7 +159,10 @@ class PageArtifactCompiler:
     ) -> PageArtifact:
         normalized_route, _ = split_route(route)
         source_hash = hash_source(source)
-        cache_key = (contract_version, normalized_route, source_hash)
+        # ``runtime_mode`` changes the projected method table (structured vs
+        # legacy), so the same source compiled for two modes is not the same
+        # artifact.
+        cache_key = (contract_version, str(runtime_mode or "legacy"), normalized_route, source_hash)
         cached = self.cache.get(cache_key)
         if cached is not None:
             return cached
@@ -203,7 +206,7 @@ class PageArtifactCompiler:
                 title=page_title(source),
                 size_bytes=len(source.encode("utf-8")),
             )
-            self.cache.put(artifact, contract_version)
+            self.cache.put(artifact, contract_version, runtime_mode)
             self._remember_snapshot(cache_key, snapshot)
             return artifact
 
@@ -230,7 +233,7 @@ class PageArtifactCompiler:
             title=page_title(source),
             size_bytes=len(source.encode("utf-8")),
         )
-        self.cache.put(artifact, contract_version)
+        self.cache.put(artifact, contract_version, runtime_mode)
         self._remember_snapshot(cache_key, snapshot)
         return artifact
 

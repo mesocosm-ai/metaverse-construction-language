@@ -27,7 +27,7 @@ def test_kanban_chain_end_to_end(tmp_path: Path):
     root.mkdir()
     result = kanban_harness.run_mode(SOURCE_SPACE, root, runtime="strict")
     assert result["runtime"]["mode"] == "strict"
-    assert result["runtime"]["contract_version"] == "2.1.0"
+    assert result["runtime"]["contract_version"] == "2.2.0"
     task = result["task"]
     assert task["from"] != task["to"]
     assert result["after_reload"] == task["to"]

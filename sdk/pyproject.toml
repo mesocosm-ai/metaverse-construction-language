@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcl-sdk"
-version = "0.3.0"
+version = "0.6.0"
 description = "Metaverse Construction Language (MCL/MCS) core Python SDK and reference host"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -162,6 +162,9 @@ class ExecutionIRMethod(BaseModel):
     execution_mode: str = ExecutionMode.LEGACY.value
     structured_ir: Optional[Dict[str, Any]] = None
     unsupported_reasons: List[Dict[str, Any]] = Field(default_factory=list)
+    # Host capability ports the method references (``http``, ``files``, ...).
+    # Missing/disabled ports fail with CAPABILITY_UNAVAILABLE at invoke time.
+    required_capabilities: List[str] = Field(default_factory=list)
     # Root names the method reads through `self.<name>` (excluding runtime
     # attributes).  A page -> service call only seeds these roots instead of
     # copying the whole page state per nested call.

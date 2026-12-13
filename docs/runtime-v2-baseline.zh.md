@@ -99,3 +99,53 @@ PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spac
 - `advance` 的 58KB 响应仍被 Space 自己的 `devspace_store_v1` 撑大；如果把它
   改成增量快照，响应会进一步下降，但这属于 Space 业务/持久化改造，不在本次
   范围内。
+
+## 6. 2.2.0 三引擎基线（2026-12-08）
+
+复现：
+
+```sh
+MCL_PROFILE=1 python sdk/bench/runtime_bench.py \
+  --iterations 10 --engines tree,compiled,legacy
+```
+
+原始数据：`sdk/bench/results/runtime-bench-20261208-2240.json`。计时与内存分两
+轮：计时轮不打 `tracemalloc`；内存轮用 1 次迭代测量每步峰值（含 loopback 与
+序列化开销），不参与延迟统计。
+
+### 6.1 每步 p50/p95 与峰值内存
+
+| 步骤 | tree p50 | tree p95 | compiled p50 | compiled p95 | legacy p50 | legacy p95 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `init` | 10.72 | 16.86 | 12.90 | 20.10 | 30.49 | 33.78 |
+| `open_task_detail` | 2.59 | 3.20 | 3.00 | 3.67 | 5.80 | 6.46 |
+| `advance_next` | 30.40 | 35.29 | 33.28 | 40.44 | 59.80 | 66.43 |
+| `advance_prev` | 32.60 | 33.41 | 35.79 | 37.60 | 62.89 | 68.23 |
+| `reload` | 25.13 | 31.67 | 27.64 | 28.80 | 44.59 | 55.68 |
+
+| 引擎 | invoke p50 | 方法执行 p50 | 持久化 p50 | 峰值内存 p50 | 每步成本 | 步数 | 执行占比 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tree`（默认） | 25.13 | 9.83 | 0.001 | 1,162 KB | 6.19 µs | 127,216 | 76.9% |
+| `compiled` | 27.64 | 12.03 | 0.001 | 1,075 KB | 7.14 µs | 126,592 | 79.1% |
+| `legacy` | 44.59 | 29.27 | 0.001 | 1,476 KB | —（`exec` 不插桩） | — | 87.8% |
+
+### 6.2 归因
+
+1. **默认仍是树遍历**：编译闭包执行器把每步 dict 分派换成了闭包调用，但每个
+   表达式/语句多一次 Python 函数调用，在 kanban 链路上比树遍历慢约 10–15%
+   （方法执行 9.83 → 12.03ms，每步 6.19 → 7.14µs）。因此 `MCL_EXEC_ENGINE`
+   默认 `tree`；compiled 保留为可切换实现，后续可做内联/跳转表优化。这个
+   结论以基准为准，不把「换执行器」当收益。
+2. **legacy 仍慢在整份状态导出/回写**：方法执行 29.27ms，约是 tree 的 3 倍；
+   `init` 响应 51.6KB vs 1.2KB（差补丁契约）。与 2.1.0 的归因一致。
+3. **持久化不是热点**：`persist_ms` p50 0.001ms，占比 <1%。
+4. **内存**：compiled 峰值最低（1,075KB），tree 1,162KB，legacy 1,476KB；
+   `tracemalloc` 口径包含 HTTP loopback/序列化，用于同机相对比较。
+
+### 6.3 端口/差分证据
+
+- `sdk/bench/results/capability-audit-*.json`：默认 559/573、lowering-on 570/573。
+- `sdk/bench/results/differential-*.json`：6 个 Space 动态 11 个用例零分歧，
+  Space 源码 SHA-256 前后一致。
+- 端口单测覆盖未配置/越界/超限/超时/取消；`test_capabilities.py` 与
+  `test_capability_facades.py`。
