@@ -6,11 +6,12 @@
  * full-state hand-off, a burst of streaming interim state events, snapshot
  * reads, and a list insertion (structural patch).
  *
- *   cd mcl_sdk/browser
+ *   cd browser
  *   npm run bench:render
  *
  * Numbers are useful for before/after comparisons on the same machine; see
- * host/docs/perf-baseline.md for the recorded baseline.
+ * `docs/runtime-v2-baseline.zh.md` and `docs/renderer-adapter-contract.zh.md`
+ * for the recorded baselines.
  */
 import "../test/setup";
 import { BrowserRenderSDK } from "../src/index";
