@@ -27,3 +27,6 @@ Thumbs.db
 
 # Runtime V2 generated bench/PoC outputs (dated evidence under sdk/bench/results is committed)
 sdk/bench/results/*.json
+
+# Editor/runtime leftovers (never commit .bak copies of sources)
+*.bak*
