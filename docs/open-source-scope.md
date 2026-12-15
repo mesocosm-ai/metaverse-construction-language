@@ -71,3 +71,21 @@ python -m pytest sdk -q
 python sdk/tests/run_golden_cases.py
 cd browser && npm ci && npm test && npm run build
 ```
+
+## GitHub settings
+
+The repository metadata (description, homepage, topics, MIT license
+recognition, default branch `main`, Discussions, Dependabot alerts, and
+automated security updates) is configured for the public release.
+
+Some settings require a public repository on the current plan:
+
+- **Branch protection / rulesets**: enable protection for `main` after the
+  visibility switch. While the repository is private, GitHub returns `403`.
+- **Secret scanning and push protection**: enable both after the visibility
+  switch. While the repository is private, GitHub returns `422`.
+
+The **social preview** image is checked in at
+[`assets/social-preview.png`](../assets/social-preview.png). GitHub has no
+public API for uploading it; set it in the repository UI under
+**Settings → General → Social preview**.

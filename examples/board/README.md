@@ -69,6 +69,22 @@ curl -s -X POST http://127.0.0.1:8765/api/internal/mcl/invoke \
   namespace collision (`MCL-DISPATCH-001`). Use `self.<page method>` and
   `mcs.<service method>` explicitly.
 
+## Edit, run, verify
+
+This is the loop an agent or a person repeats while changing the Space:
+
+1. Edit a source file. For example, change the row button text in `main.mcl`
+   from `Advance` to `Move next`, or add a third status step in `main.mcs`.
+2. Run the Space or call it again. The reference host fingerprints the sources
+   and picks up the edit on the next request; there is no separate deploy step.
+3. Verify the result. Trigger `init` or the button, read the returned
+   `statePatch` / `returnData`, and run `python scripts/verify_examples.py` to
+   confirm the example suite still passes.
+
+The same source file is what a person reads to review the change and what the
+runtime executes, so the check is tied to the running application rather than
+to a separate description of it.
+
 Docs: <https://www.mesocosm.im/docs/mcl/routing> and
 <https://www.mesocosm.im/docs/mcl/services>.
 
