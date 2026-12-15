@@ -134,7 +134,8 @@ def test_existing_spaces_have_no_new_component_diagnostics():
     spaces_root = Path.home() / "mcl-spaces"
     spaces = ReferenceSpaces(str(spaces_root))
     failures = {}
-    for space_id in ("sample-chat", "calculator", "sample-board", "sample-docs", "sample-research", "sample-lab"):
+    for item in spaces.list():
+        space_id = item.path
         runtime = ReferenceRuntime()
         space = spaces.get(space_id)
         if space is None:

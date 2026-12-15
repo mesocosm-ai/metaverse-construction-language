@@ -2,8 +2,8 @@
 
 A directory is a Space.  Its directory name is the Space :attr:`SpaceRef.path`;
 ``SPACE.md`` frontmatter supplies the display name and description.  This is the
-smallest host that proves the MCL SDK is independent from a host, and it is
-also the shared editing primitive for hosts that expose file-edit tools.
+smallest host that proves the MCL SDK is independent from any specific host,
+and it is also the shared editing primitive for hosts that expose file-edit tools.
 """
 
 from __future__ import annotations

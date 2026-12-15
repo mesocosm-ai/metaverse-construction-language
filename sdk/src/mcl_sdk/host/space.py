@@ -1,7 +1,7 @@
 """Host-agnostic Space selection, path naming, and catalog rendering.
 
 This module is intentionally free of I/O and host imports.  A host (the file
-reference host, a host/a host, or an embedding application) supplies the list
+reference host or an embedding application) supplies the list
 of bound Spaces as :class:`SpaceRef` values and this module decides which one a
 tool call targets.
 

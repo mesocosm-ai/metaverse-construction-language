@@ -7,8 +7,7 @@ runtime modes and prints/records an evidence report:
     python sdk/bench/kanban_poc.py --mode legacy
     python sdk/bench/kanban_poc.py --compare
 
-The source Space defaults to ``~/mcl-spaces/sample-board`` and can be changed
-with ``--source`` or ``MCL_POC_SPACE``.  ``data.json`` is never copied: the
+Supply the kanban Space with ``--source`` or ``MCL_POC_SPACE``.  ``data.json`` is never copied: the
 Space's own ``bootstrap`` writes the deterministic seed into the copied Space.
 """
 

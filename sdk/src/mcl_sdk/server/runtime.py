@@ -183,7 +183,7 @@ def _referenced_data_roots(source: str, data_keys) -> List[str]:
 
 
 class ReferenceRuntime:
-    """Small in-process runtime that mirrors the a host Space runtime payloads."""
+    """Small in-process runtime that mirrors the reference host payloads."""
 
     def __init__(
         self,
@@ -631,9 +631,9 @@ class ReferenceRuntime:
                 "task_id": "",
                 "component_context_map": dict(component_context_map or {}),
                 "invocation_id": invocation_id,
-                # The host Session that launched this invocation when the caller
-                # is the host plugin. `trigger_agent_session` forwards it so a
-                # triggered agent session joins the same workspace.
+                # The host session that launched this invocation.
+                # `trigger_agent_session` forwards it so a triggered agent
+                # session joins the same workspace.
                 "initiator_session_id": str(initiator_session_id or ""),
             },
             state_callback=state_callback,

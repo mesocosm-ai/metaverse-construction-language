@@ -1,4 +1,4 @@
-"""Kanban end-to-end PoC on the real sample-board sources.
+"""Kanban end-to-end PoC on the Space supplied through MCL_POC_SPACE.
 
 The run is skipped when the live Space is not present.  It copies the same
 business sources twice, drops ``data.json`` so both copies start from the same

@@ -25,8 +25,17 @@ Thumbs.db
 # Packed plugin tarballs are release artifacts, never sources
 *.tgz
 
-# Runtime V2 generated bench/PoC outputs (dated evidence under sdk/bench/results is committed)
+# Generated bench/PoC outputs; only sdk/bench/results/README.md is tracked
 sdk/bench/results/*.json
+
+# Example Spaces are source-only; the reference host writes data beside them
+examples/*/data.json
+examples/**/data.json
+
+# Tooling
+*.tsbuildinfo
+.coverage
+htmlcov/
 
 # Editor/runtime leftovers (never commit .bak copies of sources)
 *.bak*

@@ -253,4 +253,4 @@ Canvas/原生适配器只需消费：
 - `browser/test/components.p0.test.ts` / `components.p1.test.ts`：结构与 DOM 快照。
 - `browser/test/components.interaction.test.ts`：选择/排序/tab/关闭/校验事件。
 - `browser/test/components.a11y.test.ts`：焦点、键盘、ARIA。
-- `sdk/bench/component_audit.py`：5 个 Space + sample-lab 的组件使用/诊断审计。
+- `sdk/bench/component_audit.py`：对 `--spaces-root` 下的 Space 做组件使用与诊断审计。

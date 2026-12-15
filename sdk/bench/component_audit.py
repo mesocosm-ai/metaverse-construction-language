@@ -1,4 +1,4 @@
-"""Component contract audit for the local Spaces.
+"""Component contract audit for a directory of Spaces.
 
 Reports every built-in component used by each Space, the diagnostic codes that
 touch components (``MCL-COMP-*``) and whether the existing pages would change
@@ -6,7 +6,7 @@ behaviour under the T2 contract.  Existing Spaces are expected to have zero
 ``MCL-COMP-*`` diagnostics because T2 only adds warning checks for built-ins and
 all current usage matches the descriptors.
 
-    PYTHONPATH=sdk/src python sdk/bench/component_audit.py --spaces-root ~/mcl-spaces
+    PYTHONPATH=sdk/src python sdk/bench/component_audit.py --spaces-root ./examples
 """
 
 from __future__ import annotations

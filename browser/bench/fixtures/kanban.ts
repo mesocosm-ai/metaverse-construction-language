@@ -1,7 +1,7 @@
 /**
  * Deterministic kanban fixture shared by the adapter tests and the benchmark.
  *
- * The shape mirrors the real sample-board `/sub_pages/plan` page (top nav,
+ * The shape mirrors a real kanban Space page (top nav,
  * four-column grid board, task cards opening a fixed modal with an input) but
  * uses only renderer-neutral primitives and a page-scoped CSS subset, so the
  * DOM and Canvas adapters can be compared on the same IR, state and events.

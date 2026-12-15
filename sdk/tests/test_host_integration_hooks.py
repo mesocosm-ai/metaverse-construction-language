@@ -1,7 +1,7 @@
 """Host integration hooks used by shared-snapshot Space runtimes.
 
 A host may execute a routed page method against one shared Space snapshot
-instead of saving one snapshot per route (the a host does this).  Two
+instead of saving one snapshot per route (some hosts do this).  Two
 additive hooks keep that model correct without changing reference-host behaviour:
 
 * ``invalidate_method_cache`` rebuilds the method index after a host merges a

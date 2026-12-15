@@ -6,7 +6,7 @@ Runtime V2 migration table: a Space with unsupported methods either stays in
 ``compat`` (structured where possible, legacy ``exec`` otherwise) or moves to
 ``strict`` once the gaps are closed.
 
-    python sdk/bench/capability_audit.py --spaces-root ~/mcl-spaces
+    python sdk/bench/capability_audit.py --spaces-root ./examples
 """
 
 from __future__ import annotations

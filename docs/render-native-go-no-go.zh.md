@@ -10,13 +10,13 @@
 
 ## 1. 环境与方法
 
-- 机器：本机 macOS（Apple Silicon），Node v22.23.3，jsdom 29。
+- 机器：macOS（Apple Silicon），Node v22.23.3，jsdom 29。
 - 基准 fixture：`browser/bench/fixtures/kanban.ts`（4 列看板、任务卡、详情
   弹窗、输入框；同一 IR/状态/事件供 DOM 与 Canvas 使用）。
 - 基准入口：`npm run bench:adapter`（`browser/bench/render-adapter-bench.ts`）；
   原始数据 `sdk/bench/results/render-adapter-20261209.json`。
 - 真实页冒烟：`browser/test/canvasPlanPage.test.ts`，从参考宿主读取
-  sample-board `/sub_pages/plan` 的编译产物（126KB IR、30KB CSS、约 800 个
+  示例看板 Space 的 `/sub_pages/board` 编译产物（约 800 个
   布局节点），只读操作：打开任务详情 → 关闭 → 打开新建任务表单。
 - **口径说明**：Canvas 使用 `RecordingSurface`（无真实 2D context），因此
   下面的「绘制耗时」是布局 + 命令生成 + 记录开销，不含 GPU/光栅化；
@@ -97,7 +97,7 @@
 | 更新性能 | 不劣于 DOM | ❌ Canvas 更新 p50 约为 DOM 的 5 倍（jsdom 口径） |
 | 首屏性能 | 有明确收益 | ⚠️ jsdom 有，真实浏览器未知 |
 | 生产风险 | a11y/选择/IME 可接受 | ❌ 屏幕阅读器与文本选择缺口 |
-| 产品需求 | 存在离开 WebView 的明确场景 | ❌ 当前 5 个 Space 均由 WebView/DOM 承载 |
+| 产品需求 | 存在离开 WebView 的明确场景 | ❌ 当前示例 Space 均由 WebView/DOM 承载 |
 
 ### 5.2 决定
 
@@ -106,7 +106,7 @@
    实验/嵌入展示面，不进入默认路径。
 3. **Native 只锁契约**：`NativeSurface` + recording spike 证明最小闭环；
    真实 Skia/CoreGraphics 实现不在本任务（需要原生构建链与签名产物）。
-4. 不把 Canvas 纳入 host 插件/客户端默认发布，不重建渲染包。
+4. 不把 Canvas 纳入宿主默认发布，不重建渲染包。
 
 ### 5.3 何时重访（Go 条件）
 
@@ -131,6 +131,6 @@ npm run bench:adapter                       # 输出 JSON
 # 真实页冒烟（参考宿主在 8765）
 MCL_CANVAS_SMOKE_BASE_URL=http://127.0.0.1:8765 \
 MCL_CANVAS_SMOKE_SPACE=sample-board \
-MCL_CANVAS_SMOKE_ROUTE=/sub_pages/plan \
+MCL_CANVAS_SMOKE_ROUTE=/sub_pages/board \
 node --require ts-node/register/transpile-only --test test/canvasPlanPage.test.ts
 ```

@@ -1,9 +1,9 @@
 """Model layer for the MCL SDK.
 
 The SDK ships and runs in places where no third-party wheels can be installed:
-the host plugin starts the reference host from its own package, and a hardened
-Python interpreter (the one the desktop host bundles) refuses to load
-unsigned extension modules such as ``pydantic_core``. This module therefore
+an embedding host starts the reference host from its own package, and a
+hardened Python interpreter refuses to load unsigned extension modules such as
+``pydantic_core``. This module therefore
 provides the small, frozen part of the pydantic surface the SDK actually uses —
 declared fields with defaults, ``model_dump``, after-validators and
 ``ConfigDict`` — with the standard library only.

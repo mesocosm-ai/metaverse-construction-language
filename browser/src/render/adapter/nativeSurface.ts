@@ -1,5 +1,5 @@
 /**
- * Native surface contract for Electron/a host shells (T3 spike).
+ * Native surface contract for Electron/desktop shells (T3 spike).
  *
  * The SDK owns layout, paint commands, hit testing, event semantics and state;
  * the host owns the window, text/graphics stack, input method, clipboard, file

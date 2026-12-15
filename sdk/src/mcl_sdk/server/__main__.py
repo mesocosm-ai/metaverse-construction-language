@@ -2,8 +2,8 @@
 
     python -m mcl_sdk.server --spaces-root ./spaces --port 8765
 
-The host binds loopback by default, serves `/api/space/*` for the host sidebar,
-and serves `/api/internal/mcl/*` for the MCL agent tools.
+The host binds loopback by default, serves `/api/space/*` for page rendering
+and `/api/internal/mcl/*` for direct tool calls.
 """
 
 from __future__ import annotations

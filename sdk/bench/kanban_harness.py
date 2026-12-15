@@ -8,13 +8,14 @@ reference host and drives
 
     open task detail -> advance to the adjacent status -> board refresh -> reload
 
-over the same HTTP endpoints the host sidebar uses.  It is shared by
+over the same HTTP endpoints the reference host exposes.  It is shared by
 ``sdk/tests/test_kanban_poc.py`` and ``sdk/bench/kanban_poc.py``.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import threading
@@ -25,7 +26,11 @@ from typing import Any, Dict, Optional
 
 from mcl_sdk.server.http import ReferenceHost, make_handler
 
-DEFAULT_SOURCE_SPACE = Path.home() / "mcl-spaces" / "sample-board"
+DEFAULT_SOURCE_SPACE = (
+    Path(os.environ["MCL_POC_SPACE"]).expanduser()
+    if os.environ.get("MCL_POC_SPACE")
+    else Path.home() / "mcl-spaces" / "kanban"
+)
 PLAN_ROUTE = "/sub_pages/plan"
 #: Marks the task whose status the PoC advances.  It comes from the Space's own
 #: seed payload, so the run never depends on records a user added later.

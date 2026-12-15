@@ -4,8 +4,8 @@
 下面把解释执行、持久化、响应体积分别测量，并给出看板链路在同源码、同隔离
 数据下新旧运行时的逐项对比。
 
-- 机器：本机 macOS（Apple Silicon），Python 3.13.16，Node v22.23.3
-- 数据：`~/mcl-spaces/sample-board` 的源码副本，**删除 `data.json`** 后由 Space
+- 机器：macOS（Apple Silicon），Python 3.13.16，Node v22.23.3
+- 数据：一个示例看板 Space 的源码副本，**删除 `data.json`** 后由 Space
   自身 `bootstrap` 写入固定种子（2 迭代 + 10 任务），每次运行重新准备
 - 复现：
 
@@ -15,7 +15,7 @@ python sdk/bench/kanban_poc.py --compare
 PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spaces
 ```
 
-原始数据：`sdk/bench/results/`。
+原始数据由基准脚本生成到 `sdk/bench/results/`（该目录的生成物不入库）。
 
 ## 1. 延迟与体积
 
@@ -39,7 +39,7 @@ PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spac
 ## 2. 归因
 
 1. **响应体积**是最确定的收益：`init` 从 51.5KB 降到 1.1KB（整份状态 → 差异
-   补丁）；`advance` 仍要携带 `devspace_store_v1`（Space 自己的全量集合快照），
+   补丁）；`advance` 仍要携带 `sample_store_v1`（Space 自己的全量集合快照），
    从 86KB 降到 58KB。体积收益来自**补丁契约**，与新解释器无关。
 2. **执行耗时**：`strict` 的方法执行 p50 8.26ms，`legacy` 28.53ms。差异主要
    来自旧路径在每次嵌套调用里整份导出/回写页面状态
@@ -84,7 +84,7 @@ PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spac
 | Space | 结构化覆盖率 | 主要缺口 |
 | :--- | ---: | :--- |
 | `sample-chat` | 17/17 | — |
-| `calculator` | 28/28 | — |
+| `sample-calc` | 28/28 | — |
 | `sample-board` | 171/175 | `urllib` 网络 |
 | `sample-docs` | 92/102 | 文件/压缩/CSV/DOCX/PDF/`os`/`lambda` |
 | `sample-research` | 202/208 | `os`/`subprocess`/`lambda` |
@@ -94,9 +94,9 @@ PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spac
 ## 5. 局限
 
 - 延迟是 loopback + jsdom/进程内测量，不等同于真实浏览器点击到可见更新的
-  p95；真实浏览器需在面板重建渲染包后测（见迁移文档第 5 节）。
+  p95；真实浏览器需在宿主页面中实测（见迁移文档的宿主渲染端一节）。
 - 单机单次采样；表里的数字用于**同机对比与归因**，不作为绝对性能承诺。
-- `advance` 的 58KB 响应仍被 Space 自己的 `devspace_store_v1` 撑大；如果把它
+- `advance` 的 58KB 响应仍被 Space 自己的 `sample_store_v1` 撑大；如果把它
   改成增量快照，响应会进一步下降，但这属于 Space 业务/持久化改造，不在本次
   范围内。
 
@@ -109,7 +109,7 @@ MCL_PROFILE=1 python sdk/bench/runtime_bench.py \
   --iterations 10 --engines tree,compiled,legacy
 ```
 
-原始数据：`sdk/bench/results/runtime-bench-20261208-2240.json`。计时与内存分两
+原始数据由上面的命令生成到 `sdk/bench/results/`。计时与内存分两
 轮：计时轮不打 `tracemalloc`；内存轮用 1 次迭代测量每步峰值（含 loopback 与
 序列化开销），不参与延迟统计。
 
@@ -144,8 +144,8 @@ MCL_PROFILE=1 python sdk/bench/runtime_bench.py \
 
 ### 6.3 端口/差分证据
 
-- `sdk/bench/results/capability-audit-*.json`：默认 559/573、lowering-on 570/573。
-- `sdk/bench/results/differential-*.json`：6 个 Space 动态 11 个用例零分歧，
+- `capability_audit.py`：默认 559/573、lowering-on 570/573。
+- `differential_audit.py`：6 个 Space 动态 11 个用例零分歧，
   Space 源码 SHA-256 前后一致。
 - 端口单测覆盖未配置/越界/超限/超时/取消；`test_capabilities.py` 与
   `test_capability_facades.py`。

@@ -1,0 +1,73 @@
+# Public release scope
+
+This document records what is in the public MCL core SDK repository and what is
+deliberately outside it. It is the checklist for the first public release.
+
+## Included
+
+| Area | Contents |
+| :--- | :--- |
+| `sdk/` | Python package `mcl-sdk`, compiler, runtime, scheduler, host ports, and the file-backed reference host |
+| `browser/` | `@mcl/browser-renderer`, the browser rendering package |
+| `contracts/` | Generated component and renderer-capability contracts |
+| `docs/` | Design notes, runtime contracts, migration guides, and this scope document |
+| `scripts/` | Reference-host control, generated-artifact checks, examples verification, and repository hygiene |
+| `examples/` | Runnable Spaces that depend only on the core SDK |
+| Root files | License, notice, README (English and Chinese), contributor and community files |
+
+The Python SDK has no third-party runtime dependencies. The browser package's
+direct and transitive dependencies are listed with their licenses in
+[`THIRD-PARTY.md`](../THIRD-PARTY.md).
+
+## Excluded
+
+- Host products and their deployment, account, subscription, and storage code.
+- Host plugins and host-specific adapters; the core SDK does not import them and
+  does not depend on them at runtime.
+- Internal Spaces, private Space data, benchmark evidence captured from them,
+  and internal planning documents.
+- Credentials, tokens, keys, `.env` files, and machine-specific absolute paths.
+- Generated `dist/`, `.tgz`, virtual environments, dependency directories, and
+  caches.
+
+The tracked tree is checked by `scripts/check_repo_hygiene.py`. The check covers
+forbidden paths, secret-shaped strings, host-specific content, and broken local
+Markdown links.
+
+## License and contributions
+
+- The repository is MIT licensed. The copyright line is
+  `Copyright (c) 2026 Mesocosm AI contributors`.
+- Contributions are accepted under the same MIT License (inbound = outbound).
+  No separate CLA is required.
+- Third-party components keep their own licenses; see
+  [`THIRD-PARTY.md`](../THIRD-PARTY.md) and [`NOTICE`](../NOTICE).
+
+## Version baseline
+
+| Component | Version |
+| :--- | :--- |
+| `mcl-sdk` | 0.6.0 |
+| `@mcl/browser-renderer` | 1.3.0 |
+| Runtime contract | 2.2.0 |
+
+The renderer loads compiled IR from the SDK. Keep the SDK and renderer on the
+same baseline; do not load a newer contract into an older renderer.
+
+## History
+
+Before the first public release, the private history was rewritten to remove
+out-of-scope host-plugin material, internal planning documents, generated
+evidence containing private Space data, and machine-specific paths. Commit
+hashes from the private period are therefore not stable. The current tree and
+the public tags are the source of truth.
+
+## Verification
+
+```sh
+python scripts/check_repo_hygiene.py
+python scripts/verify_examples.py
+python -m pytest sdk -q
+python sdk/tests/run_golden_cases.py
+cd browser && npm ci && npm test && npm run build
+```

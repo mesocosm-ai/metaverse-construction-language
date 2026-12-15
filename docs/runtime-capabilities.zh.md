@@ -92,7 +92,7 @@ result.meta      # duration_ms / bytes / status / encoding ...
 
 ```sh
 # 参考宿主示例
-MCL_CAP_FILES_ROOTS="$HOME/mcl-spaces,$HOME/Documents" \
+MCL_CAP_FILES_ROOTS="$HOME/mcl-spaces,$PWD" \
 MCL_CAP_HTTP_HOSTS="api.example.com" \
 scripts/mcl-reference-host.sh restart
 

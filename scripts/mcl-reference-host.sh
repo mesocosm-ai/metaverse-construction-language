@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Start / stop the standalone MCL reference host used by the host right sidebar.
+# Start / stop the standalone MCL reference host.
 #
-# `start` launches the host in its own session (setsid), so it keeps running
-# after the host client exits or restarts. The default spaces root is
-# ~/mcl-spaces, the same catalog the sidebar shows.
+# `start` launches the host in its own session, so it keeps running after the
+# caller exits. The default spaces root is ~/mcl-spaces.
 #
 #   scripts/mcl-reference-host.sh start
 #   scripts/mcl-reference-host.sh stop
@@ -15,7 +14,7 @@
 #   MCL_SPACES_ROOT  directory whose child directories are Spaces (default: ~/mcl-spaces)
 #   MCL_HOST         bind host (default: 127.0.0.1)
 #   MCL_PORT         port (default: 8765)
-#   MCL_STATE_DIR    pid/log directory (default: ~/.host/mcl-space)
+#   MCL_STATE_DIR    pid/log directory (default: ~/.mcl/state)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,7 +22,7 @@ PYTHON=${MCL_PYTHON:-"$ROOT/.venv/bin/python"}
 SPACES_ROOT=${MCL_SPACES_ROOT:-"$HOME/mcl-spaces"}
 HOST=${MCL_HOST:-127.0.0.1}
 PORT=${MCL_PORT:-8765}
-STATE_DIR=${MCL_STATE_DIR:-"$HOME/.host/mcl-space"}
+STATE_DIR=${MCL_STATE_DIR:-"$HOME/.mcl/state"}
 LOG=${MCL_HOST_LOG:-"$STATE_DIR/host.log"}
 PID=${MCL_HOST_PID:-"$STATE_DIR/host.pid"}
 URL="http://$HOST:$PORT"

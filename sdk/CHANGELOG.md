@@ -151,7 +151,7 @@ T1 Python 执行器：完整语义、编译执行器、宿主能力端口与资�
 
 ### Why
 
-host 插件要自带宿主：它得在目标机上直接跑 `python -m mcl_sdk.server`。host 桌面运行时自带的 Python 是带 hardened runtime 签名的，拒绝加载未签名的扩展模块（`pydantic_core` 会报 `different Team IDs`），所以宿主要么捆绑一个独立运行时（几十 MB），要么彻底不依赖任何 C 扩展。后者更小、更稳，也符合"参考宿主只用标准库"的原始定位。
+嵌入式宿主需要在自己的包内直接跑 `python -m mcl_sdk.server`。带 hardened runtime 签名的桌面运行时可能拒绝加载未签名的扩展模块（例如 `pydantic_core`），所以宿主要么捆绑一个独立运行时（几十 MB），要么彻底不依赖任何 C 扩展。后者更小、更稳，也符合"参考宿主只用标准库"的原始定位。
 
 ### Deliberate limits
 

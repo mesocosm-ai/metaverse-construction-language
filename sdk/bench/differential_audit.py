@@ -5,14 +5,16 @@ Two layers:
 * **Static** — compile every method of every Space in strict mode, with and
   without the opt-in capability lowering, and report supported/unsupported
   methods, required ports and reasons.  Nothing is executed.
-* **Dynamic** — run a curated, read-mostly case per Space on two isolated
-  copies (strict vs legacy), apply the state patches and compare the normalized
-  method result, error code, final page state and data patch.
+* **Dynamic** — optionally run read-only cases from a JSON file on two
+  isolated copies (strict vs legacy), apply the state patches and compare the
+  normalized method result, error code, final page state and data patch.
 
 The script also records a SHA-256 map of every Space's sources before and after
 the run, proving the SDK did not modify any Space.
 
-    PYTHONPATH=sdk/src python sdk/bench/differential_audit.py --spaces-root ~/mcl-spaces
+    PYTHONPATH=sdk/src python sdk/bench/differential_audit.py --spaces-root ./examples
+    PYTHONPATH=sdk/src python sdk/bench/differential_audit.py --spaces-root ./examples \
+        --cases ./cases.json
 """
 
 from __future__ import annotations
@@ -21,7 +23,6 @@ import argparse
 import hashlib
 import json
 import re
-import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -32,39 +33,15 @@ from capability_audit import audit_space
 from mcl_sdk.server.runtime import ReferenceRuntime
 from mcl_sdk.server.spaces import ReferenceSpaces
 
-SPACES = ("sample-chat", "calculator", "sample-board", "sample-docs", "sample-research", "sample-lab")
 
-#: Methods that are safe to run twice on isolated copies: reads or seed writes
-#: with deterministic inputs.  Anything with network/files/agent side effects is
-#: deliberately absent; the static layer still covers it.
-DYNAMIC_CASES: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {
-    "sample-chat": [("list_chats", {})],
-    "calculator": [
-        ("calculate", {"left": 2, "right": 3, "operator": "add"}),
-        ("list_history", {}),
-    ],
-    "sample-board": [
-        ("overview", {}),
-        ("list_iterations", {}),
-        ("get_meta", {}),
-    ],
-    "sample-docs": [
-        ("list_tree", {"expanded_ids": [], "selected_id": ""}),
-    ],
-    "sample-research": [
-        ("get_dashboard", {}),
-        ("list_research", {}),
-        ("list_strategies", {}),
-    ],
-    "sample-lab": [
-        ("overview", {}),
-    ],
-}
+def _discover_spaces(root: Path) -> List[str]:
+    """Space directories under ``root``; never hard-code a private corpus."""
+    return sorted(space.path for space in ReferenceSpaces(str(root)).list())
 
 
-def _source_hashes(root: Path) -> Dict[str, str]:
+def _source_hashes(root: Path, spaces: List[str]) -> Dict[str, str]:
     digests: Dict[str, str] = {}
-    for space_id in SPACES:
+    for space_id in spaces:
         space_root = root / space_id
         if not space_root.is_dir():
             continue
@@ -85,9 +62,9 @@ def _source_hashes(root: Path) -> Dict[str, str]:
     return digests
 
 
-def _static_report(spaces_root: Path, *, compat_imports: bool) -> List[Dict[str, Any]]:
+def _static_report(spaces_root: Path, spaces: List[str], *, compat_imports: bool) -> List[Dict[str, Any]]:
     report = []
-    for space_id in SPACES:
+    for space_id in spaces:
         runtime = ReferenceRuntime(compat_imports=compat_imports)
         spaces = ReferenceSpaces(str(spaces_root))
         try:
@@ -136,7 +113,13 @@ def _case_snapshot(response: Dict[str, Any], state: Dict[str, Any]) -> Dict[str,
     }
 
 
-def _run_dynamic_cases(source_space: Path, spaces_root: Path, *, runtime_mode: str) -> Dict[str, Any]:
+def _run_dynamic_cases(
+    source_space: Path,
+    spaces_root: Path,
+    *,
+    runtime_mode: str,
+    cases_spec: List[Tuple[str, Dict[str, Any]]],
+) -> Dict[str, Any]:
     target = kanban_harness.prepare_space(source_space, spaces_root, runtime=runtime_mode, name=f"diff-{runtime_mode}")
     runtime = ReferenceRuntime(compat_imports=False)
     spaces = ReferenceSpaces(str(spaces_root))
@@ -146,7 +129,7 @@ def _run_dynamic_cases(source_space: Path, spaces_root: Path, *, runtime_mode: s
     started = runtime.compile(space)
     state = dict(started.get("initial_state") or {})
     cases: Dict[str, Any] = {}
-    for method, args in DYNAMIC_CASES.get(source_space.name, []):
+    for method, args in cases_spec:
         try:
             response = runtime.execute(space, method_name=method, args=args)
             state = _apply_patch(state, response.get("statePatch") or {}, response.get("stateRemovedKeys") or [])
@@ -170,7 +153,8 @@ def _compare(strict: Dict[str, Any], legacy: Dict[str, Any]) -> List[Dict[str, A
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Structured vs legacy differential audit")
-    parser.add_argument("--spaces-root", default=str(Path.home() / "mcl-spaces"))
+    parser.add_argument("--spaces-root", default="examples")
+    parser.add_argument("--cases", default="", help="JSON map: {space: [[method, args], ...]}")
     parser.add_argument("--out", default="")
     args = parser.parse_args(argv)
     root = Path(args.spaces_root).expanduser().resolve()
@@ -178,19 +162,30 @@ def main(argv=None) -> int:
         print(f"spaces root not found: {root}")
         return 2
 
-    before = _source_hashes(root)
+    spaces = _discover_spaces(root)
+    cases = {}
+    if args.cases:
+        raw_cases = json.loads(Path(args.cases).expanduser().read_text(encoding="utf-8"))
+        cases = {
+            str(space): [(str(method), dict(params or {})) for method, params in specs]
+            for space, specs in (raw_cases or {}).items()
+        }
+
+    before = _source_hashes(root, spaces)
     report: Dict[str, Any] = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "spaces_root": str(root),
         "source_hashes_before": before,
         "static": {
-            "default": _static_report(root, compat_imports=False),
-            "compat_imports": _static_report(root, compat_imports=True),
+            "default": _static_report(root, spaces, compat_imports=False),
+            "compat_imports": _static_report(root, spaces, compat_imports=True),
         },
         "dynamic": {},
     }
     with tempfile.TemporaryDirectory(prefix="mcl-diff-") as workspace:
-        for space_id in SPACES:
+        for space_id in spaces:
+            if space_id not in cases:
+                continue
             source = root / space_id
             if not (source / "main.mcs").is_file():
                 continue
@@ -198,14 +193,18 @@ def main(argv=None) -> int:
             legacy_root = Path(workspace) / f"{space_id}-legacy"
             strict_root.mkdir()
             legacy_root.mkdir()
-            strict = _run_dynamic_cases(source, strict_root, runtime_mode="strict") if space_id in DYNAMIC_CASES else {"mode": "strict", "cases": {}}
-            legacy = _run_dynamic_cases(source, legacy_root, runtime_mode="legacy") if space_id in DYNAMIC_CASES else {"mode": "legacy", "cases": {}}
+            strict = _run_dynamic_cases(
+                source, strict_root, runtime_mode="strict", cases_spec=cases[space_id]
+            )
+            legacy = _run_dynamic_cases(
+                source, legacy_root, runtime_mode="legacy", cases_spec=cases[space_id]
+            )
             report["dynamic"][space_id] = {
                 "strict": strict,
                 "legacy": legacy,
                 "divergences": _compare(strict, legacy),
             }
-    after = _source_hashes(root)
+    after = _source_hashes(root, spaces)
     report["source_hashes_after"] = after
     report["sources_unchanged"] = before == after
 

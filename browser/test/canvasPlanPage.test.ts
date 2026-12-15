@@ -8,16 +8,16 @@ import { RecordingSurface } from "../src/render/adapter/surfaces";
  * Real-page smoke for the Canvas adapter.
  *
  *   MCL_CANVAS_SMOKE_BASE_URL=http://127.0.0.1:8765 \
- *   MCL_CANVAS_SMOKE_SPACE=sample-board \
- *   MCL_CANVAS_SMOKE_ROUTE=/sub_pages/plan \
+ *   MCL_CANVAS_SMOKE_SPACE=<space> \
+ *   MCL_CANVAS_SMOKE_ROUTE=<route> \
  *   node --require ts-node/register/transpile-only --test test/canvasPlanPage.test.ts
  *
  * The test is read-only: it opens the task-detail modal and closes it, which
  * never writes Space data.  Skipped when no reference host is configured.
  */
 const BASE_URL = process.env.MCL_CANVAS_SMOKE_BASE_URL ?? "";
-const SPACE = process.env.MCL_CANVAS_SMOKE_SPACE ?? "sample-board";
-const ROUTE = process.env.MCL_CANVAS_SMOKE_ROUTE ?? "/sub_pages/plan";
+const SPACE = process.env.MCL_CANVAS_SMOKE_SPACE ?? "";
+const ROUTE = process.env.MCL_CANVAS_SMOKE_ROUTE ?? "";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 30));
 
@@ -32,8 +32,8 @@ async function waitFor<T>(read: () => T | null | undefined, timeoutMs = 3000): P
 }
 
 test(
-  "canvas adapter renders the real sample-board plan page",
-  { skip: BASE_URL === "" },
+  "canvas adapter renders a real kanban page",
+  { skip: BASE_URL === "" || SPACE === "" || ROUTE === "" },
   async () => {
     const start = await (await fetch(`${BASE_URL}/api/space/spaces/${SPACE}/runtime/start`)).json();
     const page = await (

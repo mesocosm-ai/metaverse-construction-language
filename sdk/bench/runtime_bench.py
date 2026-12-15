@@ -10,7 +10,7 @@ Space's own ``_snapshot_all()`` and the host's whole-document ``data.json`` writ
 are measured independently, so a hot snapshot is never credited to (or blamed
 on) the new executor.
 
-    MCL_PROFILE=1 python sdk/bench/runtime_bench.py --iterations 20
+    MCL_PROFILE=1 python sdk/bench/runtime_bench.py --source ./path/to/kanban --iterations 20
 """
 
 from __future__ import annotations

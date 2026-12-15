@@ -28,7 +28,7 @@ MCL_RUNTIME_MODE=legacy scripts/mcl-reference-host.sh restart
 
 | 项目 | 2.0.0 | 2.1.0 | 影响 |
 | :--- | :--- | :--- | :--- |
-| 方法解析 | 裸名合并，页面覆盖服务 | 命名空间分派，同名共存 | 同名 Space 的调用目标变化；本机 5 个 Space 无同名 |
+| 方法解析 | 裸名合并，页面覆盖服务 | 命名空间分派，同名共存 | 同名 Space 的调用目标变化；示例 5 个 Space 无同名 |
 | 未打开的子页动作 | 回退入口快照 | 按需编译；缺页报错 | 之前会执行错页面方法，现在返回 `PAGE_NOT_FOUND` |
 | `statePatch` | 整份页面状态 | 仅变更根 + `stateRemovedKeys` | 按根合并的客户端兼容；把 `statePatch` 当整份状态替换的客户端需要改用 `legacy` |
 | `returnData` | 整份页面状态 | 方法返回值 | 渲染端只把它用于记录 `remoteDataSnapshotMap`；工具通道一直用 `methodReturnData` |
@@ -46,8 +46,8 @@ PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spac
 | Space | 页面方法 | 服务方法 | 结构化 | 不支持 | 缺口 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | `sample-chat` | 11 | 6 | 17/17 | 0 | — |
-| `calculator` | 25 | 3 | 28/28 | 0 | — |
-| `sample-board` | 110 | 65 | 171/175 | 4 | `urllib` 网络抓取（`_http_json`、`_collect_hn`、`_collect_reddit`、`_collect_v2ex`） |
+| `sample-calc` | 25 | 3 | 28/28 | 0 | — |
+| `sample-board` | 110 | 65 | 171/175 | 4 | `urllib` 网络抓取 |
 | `sample-docs` | 56 | 46 | 92/102 | 10 | `open`、`zipfile`、`csv`、`io`、`docx`、`pypdf`、`xml.etree`、`html`、`zlib`、`os`、`ord`、`lambda` |
 | `sample-research` | 131 | 77 | 202/208 | 6 | `os`、`subprocess`、`lambda`（`sorted(key=...)`） |
 
@@ -61,8 +61,7 @@ PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spac
 2. **文件/网络/进程方法**：下一阶段增加宿主端口（`files.read_bytes`、
    `http.get_json`、`proc.run`）并在编译期把 `import open/urllib/subprocess`
    替换为端口调用；本阶段不静默改语义，也不在解释器里放行标准库。
-3. **`lambda`**：用显式辅助方法或 `by keyExpr` 以外的排序键替代；`sample-research`
-   的 5 个列表方法都只差这一处。
+3. **`lambda`**：用显式辅助方法或 `by keyExpr` 以外的排序键替代；`sample-research` 的 5 个列表方法都只差这一处。
 4. **`ord`**：加入内建白名单即可（无宿主风险），可在下一补丁处理。
 
 ## 4. 本机运行与验证
@@ -86,18 +85,13 @@ python sdk/bench/kanban_poc.py --compare
 MCL_PROFILE=1 python sdk/bench/runtime_bench.py --iterations 10
 ```
 
-## 5. host 面板与插件
+## 5. 宿主渲染端
 
-- 参考宿主由插件配置指向本仓 8765，插件无需改配置；重启宿主即生效。
-- 插件的浏览器半包是**预构建产物**，本次没有改插件仓。服务端契约（差异补丁、
-  `stateRemovedKeys`、`invocation`）对现有渲染端兼容，面板可以验证看板链路
-  （`invocation.execution_mode` 在工具返回里可见）。
-- UI V2 的「最近目标事件分派」属于渲染器行为：已在 `browser/` 实现并由
-  `browser/test/runtimeV2.test.ts`、`browser/test/pocKanban.test.ts` 覆盖；要
-  在面板里生效，需要在 `extension` 仓用 `browser/dist` 重建
-  `client/client.js` 并发版（本任务范围外）。
-- 现有插件渲染端把 `statePatch` 按根合并，因此在 `strict`/`compat` 的看板上
-  不需要改插件即可工作；若遇到把补丁当整份状态替换的旧宿主，使用 `legacy`。
+- 参考宿主与渲染包同仓；按 `SPACE.md` 的 runtime 模式启动即可验证。
+- 浏览器渲染包独立发布，宿主使用 `browser/dist` 构建产物集成。
+- 渲染端把 `statePatch` 按根合并，并读取 `stateRemovedKeys` 删除根；若宿主把
+  补丁当整份状态替换，请使用 `legacy`。
+- 「最近目标事件分派」由 `browser/` 实现，`browser/test/runtimeV2.test.ts` 覆盖。
 
 ## 6. 已知限制
 
@@ -114,7 +108,7 @@ MCL_PROFILE=1 python sdk/bench/runtime_bench.py --iterations 10
 
 | 项目 | 2.1.0 | 2.2.0 | 影响 |
 | :--- | :--- | :--- | :--- |
-| `lambda` | 编译期不支持 | 支持（位置参数/默认值） | sample-docs / sample-research 的 `sorted(key=...)` 方法转为结构化 |
+| `lambda` | 编译期不支持 | 支持（位置参数/默认值） | `sample-docs` / `sample-research` 的 `sorted(key=...)` 方法转为结构化 |
 | `ord`/`chr` 等 | 不支持 | 支持 | `_col_index` 转为结构化 |
 | 同步 `with` | 不支持 | 支持 | 端口句柄/façade 的标准写法 |
 | 动态 `exec`/`eval`/`compile` | 普通未定义名 | `MCS-FLOW-004` | 诊断更明确 |
@@ -122,7 +116,7 @@ MCL_PROFILE=1 python sdk/bench/runtime_bench.py --iterations 10
 | 契约版本 | 2.1.0 | 2.2.0（继续接受 2.0.0/2.1.0） | 增量字段，不改既有语义 |
 | 引擎 | 仅树遍历 | 树遍历（默认）/编译闭包（`MCL_EXEC_ENGINE=compiled`） | 默认不变 |
 
-### 7.2 覆盖（2026-12-08 实测，5 个业务 Space + sample-lab）
+### 7.2 覆盖（2026-12-08 实测，5 个示例 Space + sample-lab）
 
 ```sh
 PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spaces
@@ -132,7 +126,7 @@ PYTHONPATH=sdk/src python sdk/bench/capability_audit.py --spaces-root ~/mcl-spac
 | Space | 默认 structured / total | lowering-on structured / total |
 | :--- | ---: | ---: |
 | sample-chat | 17/17 | 17/17 |
-| calculator | 28/28 | 28/28 |
+| sample-calc | 28/28 | 28/28 |
 | sample-board | 171/175 | 175/175 |
 | sample-docs | 94/102 | 100/102 |
 | sample-research | 206/208 | 207/208 |

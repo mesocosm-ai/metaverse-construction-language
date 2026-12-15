@@ -70,7 +70,7 @@
 「方法返回值」语义。页面状态提交用「进入时基线 + 观察到变更的根」计算，嵌套
 服务调用不再整份导出/回写页面状态。
 
-**兼容性论证**：host 插件内嵌的渲染端（`enableStatePatches` 默认 true）按根合并
+**兼容性论证**：宿主渲染端（`enableStatePatches` 默认 true）按根合并
 `statePatch` 并读取 `stateRemovedKeys`；`returnData` 在渲染端只用于记录
 `remoteDataSnapshotMap`，无功能依赖。`legacy` 模式保留整份状态语义可完全回退。
 
@@ -101,7 +101,7 @@
 
 ## 结果
 
-- `strict` 下 5 个本机 Space 的结构化覆盖：sample-chat 17/17、calculator 28/28、
+- `strict` 下 5 个示例 Space 的结构化覆盖：sample-chat 17/17、sample-calc 28/28、
   sample-board 171/175、sample-docs 92/102、sample-research 202/208；缺口全部
   是宿主文件/网络/进程能力与 `lambda`。
 - 看板链路在同源码、同隔离数据下 strict 与 legacy 的 `methodReturnData`、最终
@@ -173,11 +173,11 @@
 
 ### 2.2.0 结果
 
-- 默认（lowering 关）：559/573 方法结构化（5 个业务 Space + sample-lab；
+- 默认（lowering 关）：559/573 方法结构化（5 个示例 Space + sample-lab；
   `lambda`/`ord` 关闭 6 个缺口，剩余 14 个是文件/网络/进程能力）。
 - lowering 开：570/573；仅 `_docx_to_markdown`、`_pdf_to_text`、`sync_gsc_now`
   仍不可支持。
-- 差分：6 个 Space（5 个业务 Space + sample-lab）静态全量 + 动态 11 个只读用例，
+- 差分：6 个 Space（5 个示例 Space + sample-lab）静态全量 + 动态 11 个只读用例，
   strict/legacy 方法返回值、错误码、最终状态与 dataPatch 零分歧；Space 源码
   SHA-256 不变。
 - 三引擎基准（10 轮/步）：tree invoke p50 25.1ms、compiled 27.6ms、legacy
