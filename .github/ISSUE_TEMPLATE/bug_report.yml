@@ -1,0 +1,58 @@
+name: Bug report
+description: Report a problem in the MCL core SDK, reference host, browser renderer, or examples.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please do not include secrets, credentials, private Space data, or internal host details.
+        For security issues, use SECURITY.md instead of opening an issue.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Minimal Space or example, exact commands, and the smallest input that shows the problem.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: mcl-sdk, @mcl/browser-renderer, runtime contract, Python, Node.js, and host type.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Python SDK
+        - Reference host
+        - Browser renderer
+        - MCL/MCS language or compiler
+        - Runtime
+        - Components
+        - Examples or documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics and logs
+      description: Include MCL-* diagnostics, structured errors, and trace IDs when available.
+      render: text
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, architecture, install method, and anything else relevant.

@@ -1,171 +1,293 @@
 # Metaverse Construction Language (MCL)
 
-MCL is a declarative page language and its paired service language MCS. This
-repository is the home of the language SDK and its browser renderer:
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml/badge.svg)](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
+[![Node.js 20 or 22](https://img.shields.io/badge/node-20%20%7C%2022-green.svg)](https://nodejs.org/)
+[![SDK 0.6.0](https://img.shields.io/badge/sdk-0.6.0-blue.svg)](sdk/CHANGELOG.md)
+[![Contract 2.2.0](https://img.shields.io/badge/contract-2.2.0-informational.svg)](docs/runtime-v2-contract.zh.md)
 
-- `sdk/` — the lowest-level Python SDK: `pyproject.toml`, `src/mcl_sdk`
-  (contract, parser, compiler, runtime, scheduler, host ports) and `tests/`.
-- `sdk/src/mcl_sdk/server` — standalone file-backed reference host for the host
-  Space sidebar (`python -m mcl_sdk.server`).
-- `browser/` — `@mcl/browser-renderer`, the browser rendering package.
-- `scripts/mcl-reference-host.sh` — start/stop the reference host outside host.
-- `docs/` — design and integration notes, including the Runtime V2 contract
-  ([`docs/runtime-v2-contract.zh.md`](docs/runtime-v2-contract.zh.md)), migration
-  guide and baseline.
+**English | [简体中文](README.zh-CN.md)**
 
-The host extension (`@mcl/extension`: MCL/MCS tools, Space catalog,
-right-sidebar renderer, `/` Space reference) is a separate repository:
-[mesocosm-ai](https://github.com/mesocosm-ai).
-The plugin ships its own prebuilt browser half, so installing it never needs
-this repository or a Node toolchain.
+> **Context is code, code is context.**
 
-The SDK is framework-only: it never imports a host or a specific host. A host
-implements the ports it needs; the reference host serves file Spaces and the
-same runtime contract as the a host.
+MCL is an open-source language and core SDK for software that people and agents
+can read, change, run, and verify together. A Space keeps the interface, state,
+service methods, routes, data access, and capability calls in one
+agent-readable structure. The SDK compiles that structure, executes its methods,
+and returns state and data patches for a renderer and for agents.
 
-## Runtime 2.2 (SDK 0.4.0)
+## Contents
 
-The structured executor now covers `lambda`, synchronous `with`, `ord`/`chr`,
-`raise ... from` and starred unpacking, and can run methods through host
-capability ports instead of the host environment:
+- [Why MCL](#why-mcl)
+- [What is MCL, MCS, and Space](#what-is-mcl-mcs-and-space)
+- [How it works](#how-it-works)
+- [Architecture and repository layout](#architecture-and-repository-layout)
+- [Quick start](#quick-start)
+- [Docs, examples, and versioning](#docs-examples-and-versioning)
+- [Contributing, security, and license](#contributing-security-and-license)
 
-- `http`, `urls`, `files`, `documents`, `env`, `tasks` — deny-by-default,
-  allowlisted, size/time bounded, audited. See
-  [`docs/runtime-capabilities.zh.md`](docs/runtime-capabilities.zh.md).
-- `MCL_CAP_COMPAT_IMPORTS=1` opts into lowering the corpus' `urllib`/open/
-  `os.path`/`zipfile`/`xml`/`csv`/`io`/`html`/`zlib` shapes onto those ports;
-  it is off by default so existing Spaces keep their current behavior.
-- A compiled closure engine (`MCL_EXEC_ENGINE=compiled`) exists but the
-  benchmark currently favors the tree interpreter, which stays the default.
-- Contract version is `2.2.0`; `compat` remains the default mode and `legacy`
-  remains available for full rollback.
+## Why MCL
 
-## Component contract (SDK 0.5.0)
+MCL answers two problems that show up when agents take part in both writing and
+using software.
 
-Built-in components are now described by a single registry and two generated
-artifacts (`contracts/components.json` and
-`browser/src/render/componentContract.generated.ts`). The new P0/P1 primitives
-are `table`/`data_grid`, `tab_view`, `dialog`, `notice`, `form_field`, `badge`,
-`avatar`, `progress`, `pagination`, `tooltip`, `popover`, `menu`/`dropdown`.
+### 1. Context quality when AI writes most of the code
 
-Existing Spaces keep using `modal`/`tabs`/`tab_item`/`toast` as universal
-components: those names are deliberately **not** registered as built-ins. See
-[`docs/components.zh.md`](docs/components.zh.md) and the
-[`MCL-COMP-*` diagnostics](docs/runtime-v2-contract.zh.md).
+Ask an agent to change the "overdue invoices" card in a research app. In a
+typical stack, the interface lives in one component file, state in another, the
+query in an API service, and the meaning in a wiki page. The agent reads a slice
+and edits only that slice. It changes the label but not the filter, or writes a
+query that disagrees with the schema it saw an hour ago. The result is a loop of
+plausible fixes, stale assumptions, and new bugs.
 
-```sh
-python scripts/generate-component-contract.py          # regenerate artifacts
-python scripts/generate-component-contract.py --check  # CI drift check
+MCL writes the interface, state, methods, routes, and data access in one
+structure. The agent can read the whole context instead of guessing at it, and
+the same code runs the application it changed.
+
+### 2. Application context when an agent is a software user
+
+Now ask the agent to "move every overdue invoice to review" on behalf of a user.
+It needs to know which screen shows invoices, what "overdue" means, where the
+selection state lives, what the review action calls, and what that action is
+allowed to change.
+
+A screenshot or a hand-written prompt leaves those answers outside the
+application. Teams then maintain side documents that drift from the product.
+MCL makes the application context part of the application: the interface,
+state, methods, routes, and data types are the same source an agent reads and
+the runtime executes.
+
+### The design principle
+
+**Context is code, code is context.**
+
+Anything an agent must understand about the application is written in the code
+that runs it. That code is enough context for a confident change, and the change
+is verifiable by running the same application. MCL optimizes for that loop, not
+for syntax novelty.
+
+MCL is not a chatbot, a drag-and-drop low-code builder, or a prompt layer over a
+fixed template. It does not replace React or Python: a host can use either. MCL
+defines the application model and the contract between the page, the runtime,
+and the renderer. It is also not finished: SDK 0.6.0 is the current baseline,
+DOM rendering is stable, Canvas is an opt-in preview, and native rendering is a
+contract prototype.
+
+## What is MCL, MCS, and Space
+
+| Part | What it describes |
+| :--- | :--- |
+| MCL | The declarative page language: `<view>`, `<style>`, and page `<script>` |
+| MCS | The paired service language: methods, data, and schedules |
+| Space | A directory with `SPACE.md`, `main.mcl`, `main.mcs`, sub-pages, and data |
+| Runtime | Compiles sources, executes methods, and returns state and data patches |
+| Renderer | Turns compiled IR and state into DOM, Canvas, or a native surface |
+| Core SDK | The Python package `mcl-sdk` plus `@mcl/browser-renderer` |
+
+A **host** owns Spaces, storage, accounts, and the mount point. It implements the
+ports it needs and embeds the core SDK. The **reference host** in this repository
+serves file-backed Spaces over loopback and is the smallest working example of
+that wiring.
+
+### A runnable example
+
+This is the `hello` example. `main.mcl` renders state, a button calls a page
+method, and the page method calls an MCS service method.
+
+```mcl
+<view>
+[page]
+    [heading]
+        {"text": "Hello MCL"}
+    [text]
+        {"id": "greeting", "text": "$self.message"}
+    [button]
+        {"id": "hello_btn", "text": "Say hello", "onClick": "say_hello"}
+</page>
+</view>
+
+<script>
+state:
+    message(String): "Ready"
+
+def say_hello:
+    @flow:
+        data = await mcs.hello(name="MCL")
+        self.message = data["text"]
+</script>
 ```
 
-## Renderer adapters (SDK 0.6.0, T3)
-
-DOM is still the default renderer. T3 adds a renderer-neutral adapter contract
-(virtual tree → layout → paint commands → hit testing / events), a Canvas 2D
-narrow prototype and a native-surface contract spike:
-
-- `renderAdapterType: "canvas"` paints boxes/text/buttons/inputs/lists/modals
-  with a 2D surface; unsupported components fall back to a positioned DOM
-  subtree (hybrid rendering). Inputs use a host overlay so IME/caret/clipboard
-  stay native.
-- `renderAdapterType: "native"` requires `rendererOptions.native.surface`; the
-  recording-surface spike proves text/box/button/list + scroll + input/IME.
-- The capability matrix is generated from the component registry:
-  `contracts/renderer-capability.json` and
-  `browser/src/render/adapter/capabilityMatrix.generated.ts`.
-
-```sh
-python scripts/generate-renderer-capability.py --check  # matrix drift check
-cd browser && npm run bench:adapter                      # DOM vs Canvas evidence
+```mcs
+def hello:
+    @input:
+        name(String): "Name to greet"
+    @return:
+        text(String): "The greeting"
+    @flow:
+        return {"text": "Hello, " + name + " from MCS"}
 ```
 
-See [`docs/renderer-adapter-contract.zh.md`](docs/renderer-adapter-contract.zh.md)
-and the [Go/No-Go report](docs/render-native-go-no-go.zh.md) (decision: keep DOM
-as the default; Canvas is an explicit opt-in prototype).
+The page starts with `Ready`. A click calls the page method `say_hello`, which
+calls the service method `hello` through `mcs`, and the returned state patch sets
+`message` to `Hello, MCL from MCS`. Page methods and service methods use separate
+namespaces.
+
+## How it works
+
+1. A person or agent edits the Space sources.
+2. The SDK compiles the page and service methods and reports diagnostics.
+3. A page action or a direct call executes a method.
+4. The runtime returns the method result, a state patch, a data patch, and any
+   client actions.
+5. The renderer updates the view; a person checks it, and an agent can inspect
+   state, data, and diagnostics.
+
+There is no separate deployment step in the reference host: a changed source
+file is picked up by the next compile. The agent edits the same structure it
+later reads when it uses the application, so the authoring and using loops share
+one representation.
+
+Runtime contract 2.2.0 supports three execution modes. `compat` is the default:
+methods that can run on the structured interpreter do so, and the rest fall back
+to the legacy executor with the mode reported. `strict` accepts only the
+structured subset, and `legacy` restores the pre-V2 behavior. A Space selects its
+mode in `SPACE.md`; a host can change its default with `MCL_RUNTIME_MODE`.
+
+Host capabilities are ports, not ambient standard-library access. `http`,
+`urls`, `files`, `documents`, `env`, and `tasks` are deny-by-default, allowlisted,
+bounded, and audited. See
+[`docs/runtime-capabilities.zh.md`](docs/runtime-capabilities.zh.md).
+
+## Architecture and repository layout
+
+```text
+host (Spaces, storage, accounts, UI shell)
+  ├─ implements the ports it needs
+  └─ Python SDK: compile → execute → state/data patches
+        ↕ contracts / IR
+     browser renderer: IR + state → DOM | Canvas | native surface
+```
+
+| Path | Contents |
+| :--- | :--- |
+| [`sdk/`](sdk/) | Python package `mcl-sdk`: contracts, parser, compiler, runtime, scheduler, host ports, tests, and the reference host |
+| [`browser/`](browser/) | `@mcl/browser-renderer`: the browser rendering package |
+| [`contracts/`](contracts/) | Generated component and renderer-capability contracts |
+| [`docs/`](docs/) | Runtime contracts, migration notes, design records, and the public release scope |
+| [`examples/`](examples/) | Runnable Spaces for the core SDK |
+| [`scripts/`](scripts/) | Reference-host control, artifact checks, example verification, and repository hygiene |
+| [`.github/`](.github/) | CI, issue and PR templates, code owners, and dependency updates |
+
+The Python SDK does not import a specific host. A host supplies Spaces, storage,
+and execution through the published surfaces: `FileSpaceRegistry` and
+`FileSpaceSourceStore`, `SnapshotRepository`, `DataStorePort` (with
+`InMemoryDataStore` as the reference adapter), `ScheduleService`, capability
+configuration, and optional skill, MCP, and agent-session callbacks. The
+reference host is the working example of those pieces; a production host adds
+authentication, TLS, quotas, and durable storage.
 
 ## Quick start
 
+Requirements: Python 3.11 or newer. Node.js 20 or 22 is needed only for the
+browser package.
+
+### 1. Install the SDK from source
+
+Until the first registry release, install the packages from this repository.
+
 ```sh
-cd sdk
+git clone https://github.com/mesocosm-ai/metaverse-construction-language.git
+cd metaverse-construction-language
 python3.11 -m venv .venv
 . .venv/bin/activate
-pip install -e '.[dev]'
-pytest
-python tests/run_golden_cases.py
+pip install -e 'sdk[dev]'
+python -c "import mcl_sdk; print(mcl_sdk.__file__)"
 ```
 
-Browser renderer:
+On Windows, activate with `.venv\Scripts\activate`.
+
+### 2. Start the reference host and run a Space
+
+```sh
+python -m mcl_sdk.server --spaces-root examples --port 8765
+```
+
+In a second terminal:
+
+```sh
+curl -s http://127.0.0.1:8765/api/space/spaces
+curl -s http://127.0.0.1:8765/api/space/spaces/hello/runtime/start
+curl -s -X POST http://127.0.0.1:8765/api/internal/mcl/invoke \
+  -H 'content-type: application/json' \
+  -d '{"workspaceId":"hello","type":"TRIGGER_ACTION","elementId":"hello_btn","event":"click"}'
+```
+
+Expected result: the last response has `ok: true` and
+`statePatch.message == "Hello, MCL from MCS"`. The [hello README](examples/hello/README.md)
+explains the two files. To verify every example, run:
+
+```sh
+python scripts/verify_examples.py
+```
+
+### 3. Run the SDK tests and checks
+
+```sh
+pytest sdk -q
+python sdk/tests/run_golden_cases.py
+python scripts/generate-component-contract.py --check
+python scripts/generate-renderer-capability.py --check
+python scripts/check_repo_hygiene.py
+```
+
+### 4. Build the browser renderer
 
 ```sh
 cd browser
 npm ci
 npm test
 npm run build
-npm run bench:adapter   # optional: DOM vs Canvas fixture benchmark
 ```
 
-## Reference host
+The browser package consumes compiled IR from the Python runtime; it does not
+compile raw MCL source. Install it from this repository through a workspace or
+`file:` dependency until a registry release is available. The renderer guide is
+at <https://www.mesocosm.im/docs/sdk/renderer>.
 
-The reference host is a standard-library-only HTTP server for file-backed
-Spaces. It serves both halves the host plugin needs: `/api/internal/mcl/*` for
-the tools and `/api/space/*` for the sidebar.
+## Docs, examples, and versioning
 
-```sh
-# from the repository root, after `pip install -e 'sdk[dev]'`
-scripts/mcl-reference-host.sh start     # default spaces root ~/mcl-spaces
-# Spaces run in `compat` by default; set `runtime: strict|compat|legacy` in
-# SPACE.md or MCL_RUNTIME_MODE to change the default.
-scripts/mcl-reference-host.sh status
-scripts/mcl-reference-host.sh stop
-```
+- **Language documentation:** <https://www.mesocosm.im/docs/mcl>
+- **Core SDK and embedding documentation:** <https://www.mesocosm.im/docs/sdk>
+- **MCL overview:** <https://www.mesocosm.im/mcl>
+- **Examples:** [`examples/README.md`](examples/README.md)
+- **Changelog:** [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md)
+- **Design notes in this repository:** [`docs/`](docs/) (currently Chinese; the
+  website documentation is available in English and Chinese)
+- **Public release scope and history note:** [`docs/open-source-scope.md`](docs/open-source-scope.md)
 
-or run it in the foreground:
+Current baseline:
 
-```sh
-python -m mcl_sdk.server --spaces-root ./spaces --port 8765
-```
+| Component | Version | Status |
+| :--- | :--- | :--- |
+| `mcl-sdk` | 0.6.0 | Current SDK |
+| `@mcl/browser-renderer` | 1.3.0 | Current renderer |
+| Runtime contract | 2.2.0 | Current contract |
+| DOM renderer | default | Stable |
+| Canvas renderer | opt-in | Preview |
+| Native surface | contract spike | Prototype |
 
-A Space is a directory:
+Keep the SDK and renderer on the same baseline. A newer contract loaded into an
+older renderer is not supported. The contract version is broadcast by the
+runtime: `strict` and `compat` use 2.2.0, and `legacy` uses 2.0.0.
 
-```text
-spaces/
-  alpha/
-    SPACE.md
-    main.mcl
-    main.mcs
-    data.json      # optional, written back by the runtime
-```
+## Contributing, security, and license
 
-Point the plugin at it in the profile patch:
-
-```yaml
-- id: mcl
-  config:
-    endpoint: 'http://127.0.0.1:8765/api/internal/mcl'
-    hostEndpoint: 'http://127.0.0.1:8765/api/space'
-```
-
-Each tool accepts an optional `space` value (the Space path or id). With a
-session selection from `/` or the sidebar, omission uses that Space; otherwise
-exactly one bound Space is required. See `docs/space-architecture.zh.md` and
-`docs/multi-page-and-collections.zh.md`; the plugin-side contract lives in the
-plugin repository's `docs/`.
-
-### Letting the agent write Space sources
-
-host runs file tools under a sandbox that only allows the session workspace. Add
-the spaces root to the profile's `sandbox-policy` `additionalWritableRoots`, or
-every write into a Space asks for approval:
-
-```yaml
-- id: sandbox-policy
-  config:
-    mode: !!js process.env.MCL_PERMISSION_MODE ?? 'workspace-write'
-    workspaceRoot: !!js process.cwd()
-    additionalWritableRoots:
-      - /path/to/mcl-spaces   # must be an existing absolute directory
-```
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for setup, checks, and boundaries.
+- Questions and ideas: use GitHub Discussions.
+- Security reports: follow [`SECURITY.md`](SECURITY.md); do not open a public
+  issue.
+- Community standards: [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+- Support and supported versions: [`SUPPORT.md`](SUPPORT.md).
+- License: MIT, see [`LICENSE`](LICENSE). Third-party components keep their own
+  licenses; see [`THIRD-PARTY.md`](THIRD-PARTY.md) and [`NOTICE`](NOTICE).

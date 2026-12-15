@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest an improvement to the MCL language, core SDK, renderer, or examples.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the problem first. MCL is a language and application model; proposals should say which part of the model or contract changes.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what blocks you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The smallest change that solves the problem. Include syntax, API, or contract sketches if useful.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing workarounds or other designs.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - MCL page language
+        - MCS service language
+        - Python SDK
+        - Runtime and capabilities
+        - Browser renderer
+        - Components and theming
+        - Examples and documentation
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This request is about the core SDK, not a specific host plugin or deployment.

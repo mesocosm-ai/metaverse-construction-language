@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/mesocosm-ai/metaverse-construction-language/discussions
+    about: Ask a usage question or discuss a design idea.
+  - name: Documentation
+    url: https://www.mesocosm.im/docs/mcl
+    about: Language, runtime, SDK, and compatibility documentation.
+  - name: Security report
+    url: https://github.com/mesocosm-ai/metaverse-construction-language/security/advisories/new
+    about: Report a vulnerability privately.
