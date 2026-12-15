@@ -14,7 +14,7 @@
   "dependencies": {
     "dompurify": "^3.5.1",
     "echarts": "^6.1.0",
-    "marked": "^18.0.5",
+    "marked": "^18.4.1",
     "pyodide": "^0.23.4"
   },
   "devDependencies": {
