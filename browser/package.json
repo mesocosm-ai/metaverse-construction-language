@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "dompurify": "^3.4.10",
-    "echarts": "^6.0.0",
+    "echarts": "^6.1.0",
     "marked": "^18.0.5",
     "pyodide": "^0.23.4"
   },
