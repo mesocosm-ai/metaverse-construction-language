@@ -4,8 +4,8 @@
 [![CI](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml/badge.svg)](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Node.js 20 or 22](https://img.shields.io/badge/node-20%20%7C%2022-green.svg)](https://nodejs.org/)
-[![SDK 0.6.0](https://img.shields.io/badge/sdk-0.6.0-blue.svg)](sdk/CHANGELOG.md)
-[![Contract 2.2.0](https://img.shields.io/badge/contract-2.2.0-informational.svg)](docs/runtime-v2-contract.zh.md)
+[![SDK 0.6.0](https://img.shields.io/badge/sdk-0.6.0-blue.svg)](https://www.mesocosm.im/zh/docs/sdk/python)
+[![Contract 2.2.0](https://img.shields.io/badge/contract-2.2.0-informational.svg)](https://www.mesocosm.im/zh/docs/mcl/runtime)
 
 **[English](README.md) | 简体中文**
 
@@ -18,8 +18,17 @@ MCL 是一门开源语言与核心 SDK，用来构建人和 Agent 能一起阅�
 Agent 可读的结构里。SDK 负责编译这个结构、执行其中的方法，并把状态补丁与数据补丁
 交给渲染器和 Agent。
 
+## 在 Mesocosm 中体验 MCL
+
+Mesocosm 针对 MCL 做了专用 harness，使用体验更好，能更快上手体验 MCL 的能力。
+同一个工作空间提供 Space、MCL 运行时、渲染与 Agent，可以直接编写、修改、运行并
+验证同一个应用。不必先自己搭 SDK、参考宿主和渲染器，直接在 Mesocosm 里体验 MCL。
+
+[下载 Mesocosm](https://www.mesocosm.im/zh/download) · [在官网了解 MCL](https://www.mesocosm.im/zh/mcl)
+
 ## 目录
 
+- [在 Mesocosm 中体验 MCL](#在-mesocosm-中体验-mcl)
 - [为什么需要 MCL](#为什么需要-mcl)
 - [MCL、MCS 与 Space](#mclmcs-与-space)
 - [如何工作](#如何工作)
@@ -137,7 +146,7 @@ V2 之前的行为。Space 在 `SPACE.md` 中选择模式，宿主可以用 `MCL
 
 宿主能力是端口，不是环境里的标准库。`http`、`urls`、`files`、`documents`、
 `env`、`tasks` 默认拒绝，需要白名单，受限且可审计。见
-[`docs/runtime-capabilities.zh.md`](docs/runtime-capabilities.zh.md)。
+[运行时文档](https://www.mesocosm.im/zh/docs/mcl/runtime)。
 
 ## 架构与仓库结构
 
@@ -151,13 +160,13 @@ host (Spaces, storage, accounts, UI shell)
 
 | 路径 | 内容 |
 | :--- | :--- |
-| [`sdk/`](sdk/) | Python 包 `mcl-sdk`：契约、解析器、编译器、运行时、调度、宿主端口、测试与参考宿主 |
-| [`browser/`](browser/) | `@mcl/browser-renderer`：浏览器渲染包 |
-| [`contracts/`](contracts/) | 生成的组件契约与渲染器能力矩阵 |
-| [`docs/`](docs/) | 运行时契约、迁移说明、设计记录与公开发布范围 |
-| [`examples/`](examples/) | 只依赖核心 SDK 的可运行 Space |
-| [`scripts/`](scripts/) | 参考宿主控制、生成物检查、示例验证与仓库卫生检查 |
-| [`.github/`](.github/) | CI、Issue / PR 模板、代码负责人与依赖更新 |
+| `sdk/` | Python 包 `mcl-sdk`：契约、解析器、编译器、运行时、调度、宿主端口、测试与参考宿主。见 [Python SDK 指南](https://www.mesocosm.im/zh/docs/sdk/python)。 |
+| `browser/` | `@mcl/browser-renderer`：浏览器渲染包。见 [渲染器指南](https://www.mesocosm.im/zh/docs/sdk/renderer)。 |
+| `contracts/` | 生成的组件契约与渲染器能力矩阵。见 [组件参考](https://www.mesocosm.im/zh/docs/mcl/components)。 |
+| `docs/` | 设计说明与公开发布范围。见 [官方文档](https://www.mesocosm.im/zh/docs/mcl)。 |
+| `examples/` | 只依赖核心 SDK 的可运行 Space。见 [入门指南](https://www.mesocosm.im/zh/docs/mcl/getting-started)。 |
+| `scripts/` | 参考宿主控制、生成物检查、示例验证与仓库卫生检查。见 [参考宿主指南](https://www.mesocosm.im/zh/docs/sdk/reference-host)。 |
+| `.github/` | CI、Issue / PR 模板、代码负责人与依赖更新。 |
 
 Python SDK 不 import 任何具体宿主。宿主通过公开接口提供 Space、存储和执行：
 `FileSpaceRegistry` 与 `FileSpaceSourceStore`、`SnapshotRepository`、
@@ -166,6 +175,9 @@ Python SDK 不 import 任何具体宿主。宿主通过公开接口提供 Space�
 生产宿主还要提供认证、TLS、配额与持久化存储。
 
 ## 快速开始
+
+想直接上手？[下载 Mesocosm](https://www.mesocosm.im/zh/download) 体验为 MCL 打造的
+专用 harness。下面的步骤从源码安装核心 SDK，适合本地开发。
 
 要求 Python 3.11 或更新版本。只有浏览器包需要 Node.js 20 或 22。
 
@@ -202,7 +214,8 @@ curl -s -X POST http://127.0.0.1:8765/api/internal/mcl/invoke \
 
 预期结果：最后一个响应有 `ok: true`，且
 `statePatch.message == "Hello, MCL from MCS"`。
-[hello README](examples/hello/README.md) 解释了这两个文件。要验证全部示例，运行：
+[入门指南](https://www.mesocosm.im/zh/docs/mcl/getting-started) 会完整走一遍一个
+Space；本仓 `examples/` 目录提供同样结构的可运行示例。要验证全部示例，运行：
 
 ```sh
 python scripts/verify_examples.py
@@ -234,12 +247,12 @@ npm run build
 ## 文档、示例与版本
 
 - **语言文档：** <https://www.mesocosm.im/zh/docs/mcl>
+- **入门与示例：** <https://www.mesocosm.im/zh/docs/mcl/getting-started>
 - **核心 SDK 与嵌入文档：** <https://www.mesocosm.im/zh/docs/sdk>
+- **Python SDK：** <https://www.mesocosm.im/zh/docs/sdk/python>
+- **渲染器：** <https://www.mesocosm.im/zh/docs/sdk/renderer>
+- **版本与兼容：** <https://www.mesocosm.im/zh/docs/sdk/compatibility>
 - **MCL 介绍页：** <https://www.mesocosm.im/zh/mcl>
-- **示例：** [`examples/README.md`](examples/README.md)
-- **变更日志：** [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md)
-- **本仓设计说明：** [`docs/`](docs/)（当前为中文；官网文档提供中英双语）
-- **公开发布范围与历史说明：** [`docs/open-source-scope.md`](docs/open-source-scope.md)
 
 当前基线：
 

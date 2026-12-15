@@ -4,8 +4,8 @@
 [![CI](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml/badge.svg)](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Node.js 20 or 22](https://img.shields.io/badge/node-20%20%7C%2022-green.svg)](https://nodejs.org/)
-[![SDK 0.6.0](https://img.shields.io/badge/sdk-0.6.0-blue.svg)](sdk/CHANGELOG.md)
-[![Contract 2.2.0](https://img.shields.io/badge/contract-2.2.0-informational.svg)](docs/runtime-v2-contract.zh.md)
+[![SDK 0.6.0](https://img.shields.io/badge/sdk-0.6.0-blue.svg)](https://www.mesocosm.im/docs/sdk/python)
+[![Contract 2.2.0](https://img.shields.io/badge/contract-2.2.0-informational.svg)](https://www.mesocosm.im/docs/mcl/runtime)
 
 **English | [简体中文](README.zh-CN.md)**
 
@@ -19,8 +19,19 @@ service methods, routes, data access, and capability calls in one
 agent-readable structure. The SDK compiles that structure, executes its methods,
 and returns state and data patches for a renderer and for agents.
 
+## Try MCL in Mesocosm
+
+Mesocosm ships a dedicated harness for MCL with a better experience and a
+faster path to try MCL's capabilities. One workspace combines Spaces, the MCL
+runtime, rendering, and an agent that can write, change, run, and verify the
+same application. Try MCL directly in Mesocosm without assembling the SDK,
+reference host, and renderer yourself.
+
+[Download Mesocosm](https://www.mesocosm.im/download) · [Explore MCL](https://www.mesocosm.im/mcl)
+
 ## Contents
 
+- [Try MCL in Mesocosm](#try-mcl-in-mesocosm)
 - [Why MCL](#why-mcl)
 - [What is MCL, MCS, and Space](#what-is-mcl-mcs-and-space)
 - [How it works](#how-it-works)
@@ -158,8 +169,8 @@ mode in `SPACE.md`; a host can change its default with `MCL_RUNTIME_MODE`.
 
 Host capabilities are ports, not ambient standard-library access. `http`,
 `urls`, `files`, `documents`, `env`, and `tasks` are deny-by-default, allowlisted,
-bounded, and audited. See
-[`docs/runtime-capabilities.zh.md`](docs/runtime-capabilities.zh.md).
+bounded, and audited. See the
+[runtime documentation](https://www.mesocosm.im/docs/mcl/runtime).
 
 ## Architecture and repository layout
 
@@ -173,13 +184,13 @@ host (Spaces, storage, accounts, UI shell)
 
 | Path | Contents |
 | :--- | :--- |
-| [`sdk/`](sdk/) | Python package `mcl-sdk`: contracts, parser, compiler, runtime, scheduler, host ports, tests, and the reference host |
-| [`browser/`](browser/) | `@mcl/browser-renderer`: the browser rendering package |
-| [`contracts/`](contracts/) | Generated component and renderer-capability contracts |
-| [`docs/`](docs/) | Runtime contracts, migration notes, design records, and the public release scope |
-| [`examples/`](examples/) | Runnable Spaces for the core SDK |
-| [`scripts/`](scripts/) | Reference-host control, artifact checks, example verification, and repository hygiene |
-| [`.github/`](.github/) | CI, issue and PR templates, code owners, and dependency updates |
+| `sdk/` | Python package `mcl-sdk`: contracts, parser, compiler, runtime, scheduler, host ports, tests, and the reference host. See the [Python SDK guide](https://www.mesocosm.im/docs/sdk/python). |
+| `browser/` | `@mcl/browser-renderer`: the browser rendering package. See the [renderer guide](https://www.mesocosm.im/docs/sdk/renderer). |
+| `contracts/` | Generated component and renderer-capability contracts. See the [component reference](https://www.mesocosm.im/docs/mcl/components). |
+| `docs/` | Design notes and the public release scope. See the [official documentation](https://www.mesocosm.im/docs/mcl). |
+| `examples/` | Runnable Spaces for the core SDK. See the [getting started guide](https://www.mesocosm.im/docs/mcl/getting-started). |
+| `scripts/` | Reference-host control, artifact checks, example verification, and repository hygiene. See the [reference host guide](https://www.mesocosm.im/docs/sdk/reference-host). |
+| `.github/` | CI, issue and PR templates, code owners, and dependency updates. |
 
 The Python SDK does not import a specific host. A host supplies Spaces, storage,
 and execution through the published surfaces: `FileSpaceRegistry` and
@@ -190,6 +201,10 @@ reference host is the working example of those pieces; a production host adds
 authentication, TLS, quotas, and durable storage.
 
 ## Quick start
+
+Prefer a ready-to-use environment? [Download Mesocosm](https://www.mesocosm.im/download)
+for its dedicated MCL harness. The steps below install the core SDK from source
+for local development.
 
 Requirements: Python 3.11 or newer. Node.js 20 or 22 is needed only for the
 browser package.
@@ -226,8 +241,10 @@ curl -s -X POST http://127.0.0.1:8765/api/internal/mcl/invoke \
 ```
 
 Expected result: the last response has `ok: true` and
-`statePatch.message == "Hello, MCL from MCS"`. The [hello README](examples/hello/README.md)
-explains the two files. To verify every example, run:
+`statePatch.message == "Hello, MCL from MCS"`. The
+[getting started guide](https://www.mesocosm.im/docs/mcl/getting-started) walks
+through a complete Space, and the runnable `examples/` directory in this
+repository contains the same structure. To verify every example, run:
 
 ```sh
 python scripts/verify_examples.py
@@ -260,13 +277,12 @@ at <https://www.mesocosm.im/docs/sdk/renderer>.
 ## Docs, examples, and versioning
 
 - **Language documentation:** <https://www.mesocosm.im/docs/mcl>
+- **Getting started and examples:** <https://www.mesocosm.im/docs/mcl/getting-started>
 - **Core SDK and embedding documentation:** <https://www.mesocosm.im/docs/sdk>
+- **Python SDK:** <https://www.mesocosm.im/docs/sdk/python>
+- **Renderer:** <https://www.mesocosm.im/docs/sdk/renderer>
+- **Versioning and compatibility:** <https://www.mesocosm.im/docs/sdk/compatibility>
 - **MCL overview:** <https://www.mesocosm.im/mcl>
-- **Examples:** [`examples/README.md`](examples/README.md)
-- **Changelog:** [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md)
-- **Design notes in this repository:** [`docs/`](docs/) (currently Chinese; the
-  website documentation is available in English and Chinese)
-- **Public release scope and history note:** [`docs/open-source-scope.md`](docs/open-source-scope.md)
 
 Current baseline:
 

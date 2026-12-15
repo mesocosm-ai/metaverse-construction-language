@@ -5,10 +5,12 @@ contracts, parser, compiler, rendered artifacts, runtime, scheduler, Space
 registry, and the standalone reference host `python -m mcl_sdk.server`.
 
 The SDK is framework-only. It does not import a specific host product, and it
-does not depend on the browser package at runtime. The browser renderer lives in
-[`../browser/`](../browser/); the runtime contract and design notes live in
-[`../docs/`](../docs/); the public release scope is in
-[`../docs/open-source-scope.md`](../docs/open-source-scope.md).
+does not depend on the browser package at runtime. The browser renderer is
+published as `@mcl/browser-renderer`; the official documentation is at
+<https://www.mesocosm.im/docs>.
+
+> **Try MCL in Mesocosm:** Mesocosm ships a dedicated MCL harness with Spaces,
+> the runtime, and an agent in one workspace. [Download Mesocosm](https://www.mesocosm.im/download).
 
 ## Install from source
 
@@ -78,13 +80,11 @@ error rather than an implicit fallback.
 ## Documentation
 
 - Language, runtime, and SDK documentation: <https://www.mesocosm.im/docs>
-- Contract and migration notes in this repository:
-  - [`../docs/runtime-v2-contract.zh.md`](../docs/runtime-v2-contract.zh.md)
-  - [`../docs/runtime-v2-migration.zh.md`](../docs/runtime-v2-migration.zh.md)
-  - [`../docs/runtime-capabilities.zh.md`](../docs/runtime-capabilities.zh.md)
-  - [`../docs/multi-page-and-collections.zh.md`](../docs/multi-page-and-collections.zh.md)
-- Changelog: [`CHANGELOG.md`](CHANGELOG.md)
-- Examples: [`../examples/`](../examples/README.md)
+- Python SDK: <https://www.mesocosm.im/docs/sdk/python>
+- Renderer: <https://www.mesocosm.im/docs/sdk/renderer>
+- Runtime and capabilities: <https://www.mesocosm.im/docs/mcl/runtime>
+- Multi-page and collections: <https://www.mesocosm.im/docs/mcl/routing>
+- Versioning and compatibility: <https://www.mesocosm.im/docs/sdk/compatibility>
 - License: MIT, see [`../LICENSE`](../LICENSE). Third-party components are
   listed in [`../THIRD-PARTY.md`](../THIRD-PARTY.md).
 

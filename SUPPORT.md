@@ -3,11 +3,11 @@
 ## Start here
 
 - **Documentation:** <https://www.mesocosm.im/docs/mcl>
+- **Getting started and examples:** <https://www.mesocosm.im/docs/mcl/getting-started>
 - **Core SDK and host guide:** <https://www.mesocosm.im/docs/sdk>
-- **Runnable examples:** [`examples/`](examples/README.md)
-- **Language reference in this repository:** [`docs/`](docs/)
-- **Changelog and compatibility:** [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md) and
-  <https://www.mesocosm.im/docs/sdk/compatibility>
+- **Versioning and compatibility:** <https://www.mesocosm.im/docs/sdk/compatibility>
+- **Try MCL in Mesocosm:** <https://www.mesocosm.im/download> — Mesocosm's
+  dedicated MCL harness for a faster, smoother start with MCL.
 
 ## Ask a question
 

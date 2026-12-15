@@ -3,6 +3,11 @@
 Five small Spaces that run with the MCL core SDK and the reference host. None of
 them needs a plugin, an account, a database, or a network connection.
 
+New to MCL? Start with the official
+[getting started guide](https://www.mesocosm.im/docs/mcl/getting-started), or
+try the dedicated MCL harness in [Mesocosm](https://www.mesocosm.im/download)
+for a faster start.
+
 | Example | What it shows |
 | :--- | :--- |
 | [`hello/`](hello/) | One page, one MCS method, one click handler. Start here. |
