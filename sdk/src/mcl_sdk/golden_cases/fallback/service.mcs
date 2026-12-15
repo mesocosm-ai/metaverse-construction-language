@@ -1,0 +1,8 @@
+def add:
+    @input:
+        left(Int): "Left operand"
+        right(Int): "Right operand"
+    @return:
+        total(Int): "Sum"
+    @flow:
+        return {"total": left + right}

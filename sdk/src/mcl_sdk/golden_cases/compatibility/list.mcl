@@ -1,0 +1,15 @@
+<view>
+[page]
+    {when: not self.items}
+        [text]
+            {"id": "empty", "text": "No items"}
+    {each: self.items as item key item.id}
+        [text]
+            {"text": "$item.title"}
+</page>
+</view>
+
+<script>
+state:
+    items(List): []
+</script>

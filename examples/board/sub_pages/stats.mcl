@@ -1,0 +1,28 @@
+<view>
+[page]
+    [heading]
+        {"text": "Task stats"}
+    [text]
+        {"id": "backlog_count", "text": "$self.backlog"}
+    [text]
+        {"id": "doing_count", "text": "$self.doing"}
+    [text]
+        {"id": "done_count", "text": "$self.done"}
+    [link_button]
+        {"href": "/", "text": "Back to tasks"}
+</page>
+</view>
+
+<script>
+state:
+    backlog(Int): 0
+    doing(Int): 0
+    done(Int): 0
+
+def init:
+    @flow:
+        data = await mcs.task_stats()
+        self.backlog = data["backlog"]
+        self.doing = data["doing"]
+        self.done = data["done"]
+</script>

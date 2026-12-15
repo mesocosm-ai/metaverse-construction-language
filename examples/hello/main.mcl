@@ -1,0 +1,28 @@
+<view>
+[page]
+    [heading]
+        {"text": "Hello MCL"}
+    [text]
+        {"id": "greeting", "text": "$self.message"}
+    [button]
+        {"id": "hello_btn", "text": "Say hello", "onClick": "say_hello"}
+</page>
+</view>
+
+<style>
+[page]
+    padding: 24px
+[heading]
+    margin-bottom: 8px
+</style>
+
+<script>
+state:
+    message(String): "Ready"
+
+def say_hello:
+    @desc: "Call the service and show its greeting"
+    @flow:
+        data = await mcs.hello(name="MCL")
+        self.message = data["text"]
+</script>

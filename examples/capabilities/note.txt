@@ -1,0 +1,2 @@
+Capability ports are deny-by-default.
+The host must allowlist a root before the files port can read this example.

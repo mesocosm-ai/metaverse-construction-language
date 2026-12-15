@@ -1,0 +1,8 @@
+def hello:
+    @desc: "Return a greeting"
+    @input:
+        name(String): "Name to greet"
+    @return:
+        text(String): "The greeting"
+    @flow:
+        return {"text": "Hello, " + name + " from MCS"}

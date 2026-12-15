@@ -1,0 +1,123 @@
+<view>
+[page]
+    {"class": "theme-demo"}
+    [heading]
+        {"text": "Component gallery"}
+    [row]
+        [badge]
+            {"text": "T2", "tone": "info"}
+        [avatar]
+            {"name": "MCL", "size": "md"}
+        [progress]
+            {"value": 60, "max": 100, "label": "T2 coverage", "show_value": true}
+    {when: self.notice_open}
+        [notice]
+            {
+                "kind": "info",
+                "title": "Built-in components",
+                "text": "This page uses the component descriptors in contracts/components.json.",
+                "dismissible": true,
+                "onClose": "dismiss_notice"
+            }
+    [tab_view]
+        {
+            "id": "demo_tabs",
+            "tabs": [
+                {"key": "overview", "label": "Overview"},
+                {"key": "table", "label": "Table"}
+            ],
+            "active": "$self.active_tab",
+            "onChange": "set_tab"
+        }
+    {when: self.active_tab == "overview"}
+        [form_field]
+            {
+                "label": "Name",
+                "hint": "2-20 characters",
+                "for": "name_input",
+                "value": "$self.name_value"
+            }
+            [input]
+                {"id": "name_input", "placeholder": "Your name", "value": "$self.name_value"}
+        [button]
+            {"id": "save_name_btn", "text": "Save name", "onClick": "save_name"}
+    {when: self.active_tab == "table"}
+        [table]
+            {
+                "id": "demo_table",
+                "columns": [
+                    {"key": "name", "label": "Name"},
+                    {"key": "qty", "label": "Quantity", "align": "right"}
+                ],
+                "rows": "$self.rows",
+                "row_key": "id",
+                "empty_text": "No rows"
+            }
+        [pagination]
+            {"id": "demo_pager", "page": "$self.page", "pages": 3, "onChange": "change_page"}
+    [button]
+        {"id": "open_dialog_btn", "text": "Open dialog", "onClick": "open_dialog"}
+    {when: self.dialog_open}
+        [dialog]
+            {
+                "open": "$self.dialog_open",
+                "title": "Dialog",
+                "description": "Controlled by page state.",
+                "close_text": "Close",
+                "close_on_backdrop": true,
+                "onClose": "close_dialog"
+            }
+            [text]
+                {"text": "The page owns the open state."}
+</page>
+</view>
+
+<style>
+{"class":"theme-demo"}
+    --mcl-radius: 10px
+    --mcl-info: #2563eb
+[page]
+    padding: 24px
+</style>
+
+<script>
+state:
+    active_tab(String): "overview"
+    dialog_open(Bool): False
+    notice_open(Bool): True
+    page(Int): 1
+    name_value(String): ""
+    saved_name(String): ""
+    rows(List): [
+        {"id": "a", "name": "Alpha", "qty": 2},
+        {"id": "b", "name": "Beta", "qty": 5}
+    ]
+
+def set_tab:
+    @flow:
+        component = self.get_view_component("demo_tabs")
+        self.active_tab = str(component.input_context or "overview")
+
+def dismiss_notice:
+    @flow:
+        self.notice_open = False
+
+def save_name:
+    @flow:
+        component = self.get_view_component("name_input")
+        self.name_value = str(component.input_context or "")
+        self.saved_name = self.name_value
+
+def change_page:
+    @flow:
+        component = self.get_view_component("demo_pager")
+        self.page = int(component.input_context or 1)
+
+def open_dialog:
+    @flow:
+        self.dialog_open = True
+
+def close_dialog:
+    @flow:
+        self.dialog_open = False
+</script>

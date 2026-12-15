@@ -1,0 +1,35 @@
+def refresh_events:
+    @desc: "Run the scheduled refresh"
+    @return:
+        refreshed(Bool): "Whether the refresh ran"
+    @flow:
+        count = self.data.get("refresh_count")
+        if count is None:
+            count = 0
+        self.data["refresh_count"] = count + 1
+        return {"refreshed": True}
+
+def list_events:
+    @desc: "Return the events stored in the small data document"
+    @return:
+        events(List): "Current events"
+    @flow:
+        events = self.data.get("events")
+        if events is None:
+            events = []
+        return {"events": list(events)}
+
+schedule hourly_refresh:
+    @desc: "Refresh the Space every hour"
+    @trigger:
+        type: interval
+        seconds: 3600
+    @invoke:
+        method: refresh_events
+        args: {}
+    @policy:
+        enabled: true
+        concurrency: skip
+        misfire: ignore
+        retry: 0
+        timeout_seconds: 60

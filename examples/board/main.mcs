@@ -1,0 +1,61 @@
+def add_task:
+    @desc: "Insert a task in the backlog and return the list"
+    @input:
+        title(String): "Task title"
+    @return:
+        rows(List): "Tasks ordered by title"
+        created(Dict): "The inserted record"
+    @flow:
+        import uuid
+        task_id = uuid.uuid4().hex[:8]
+        created = db.insert("tasks", {"id": task_id, "title": title, "status": "backlog"})
+        rows = db.query("tasks", order=[["title", "asc"]], limit=50)
+        return {"rows": list(rows), "created": created}
+
+def list_tasks:
+    @desc: "List tasks ordered by title"
+    @return:
+        rows(List): "Tasks ordered by title"
+    @flow:
+        rows = db.query("tasks", order=[["title", "asc"]], limit=50)
+        return {"rows": list(rows)}
+
+def advance_task:
+    @desc: "Move a task to the next status"
+    @input:
+        task_id(String): "Task id"
+    @return:
+        rows(List): "Tasks after the transition"
+        updated(Dict): "The updated record"
+    @flow:
+        record = db.get("tasks", task_id)
+        if record is None:
+            rows = db.query("tasks", order=[["title", "asc"]], limit=50)
+            return {"rows": list(rows), "updated": {}}
+        status = record.get("status", "backlog")
+        next_status = "done"
+        if status == "backlog":
+            next_status = "doing"
+        elif status == "doing":
+            next_status = "done"
+        db.update(
+            "tasks",
+            task_id,
+            {"status": next_status},
+            expected_version=record.get("_version"),
+        )
+        rows = db.query("tasks", order=[["title", "asc"]], limit=50)
+        return {"rows": list(rows), "updated": db.get("tasks", task_id)}
+
+def task_stats:
+    @desc: "Count tasks per status"
+    @return:
+        backlog(Int): "Number of backlog tasks"
+        doing(Int): "Number of doing tasks"
+        done(Int): "Number of done tasks"
+    @flow:
+        return {
+            "backlog": db.count("tasks", {"status": "backlog"}),
+            "doing": db.count("tasks", {"status": "doing"}),
+            "done": db.count("tasks", {"status": "done"}),
+        }

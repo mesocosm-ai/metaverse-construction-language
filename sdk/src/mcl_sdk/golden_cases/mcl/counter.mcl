@@ -1,0 +1,19 @@
+<view>
+[page]
+    [heading]
+        {"text": "Counter"}
+    [text]
+        {"id": "value", "text": "$self.count"}
+    [button]
+        {"id": "increment_btn", "text": "Add one", "onClick": "increment"}
+</page>
+</view>
+
+<script>
+state:
+    count(Int): 0
+
+def increment:
+    @flow:
+        self.count = self.count + 1
+</script>

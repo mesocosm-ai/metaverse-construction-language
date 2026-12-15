@@ -1,0 +1,63 @@
+<view>
+[page]
+    [heading]
+        {"text": "Task Board"}
+    [row]
+        [input]
+            {"id": "title_input", "placeholder": "Task title"}
+        [button]
+            {"id": "add_btn", "text": "Add task", "onClick": "save_task"}
+    {when: not self.tasks}
+        [text]
+            {"id": "empty_state", "text": "No tasks yet."}
+    {each: self.tasks as item key item.id}
+        [row]
+            {"id": "task_row_$item.id"}
+            [text]
+                {"text": "$item.title"}
+            [badge]
+                {"text": "$item.status", "tone": "info"}
+            [button]
+                {"id": "advance_$item.id", "text": "Advance", "onClick": "advance($item.id)"}
+    [link_button]
+        {"href": "/sub_pages/stats", "text": "Open stats"}
+</page>
+</view>
+
+<style>
+[page]
+    padding: 24px
+[row]
+    gap: 8px
+    align-items: center
+</style>
+
+<script>
+state:
+    tasks(List): []
+    message(String): ""
+
+def init:
+    @flow:
+        data = await mcs.list_tasks()
+        self.tasks = data["rows"]
+
+def save_task:
+    @flow:
+        field = self.get_view_component("title_input")
+        title = field.input_context
+        if title is None or title == "":
+            self.message = "Type a title first"
+            return
+        result = await mcs.add_task(title=title)
+        self.tasks = result["rows"]
+        self.message = "Saved"
+
+def advance:
+    @input:
+        task_id(String): "Task id from the clicked row"
+    @flow:
+        result = await mcs.advance_task(task_id=task_id)
+        self.tasks = result["rows"]
+        self.message = "Updated"
+</script>

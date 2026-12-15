@@ -1,0 +1,23 @@
+<view>
+[page]
+    [heading]
+        {"text": "Capability port demo"}
+    [text]
+        {"id": "result", "text": "$self.result"}
+    [button]
+        {"id": "read_btn", "text": "Read note", "onClick": "show_note"}
+</page>
+</view>
+
+<script>
+state:
+    result(String): "Press the button to call files.read_text"
+
+def show_note:
+    @flow:
+        data = await mcs.read_note()
+        if data["ok"]:
+            self.result = data["text"]
+        else:
+            self.result = data["code"]
+</script>

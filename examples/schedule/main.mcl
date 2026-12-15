@@ -1,0 +1,22 @@
+<view>
+[page]
+    [heading]
+        {"text": "Scheduled updates"}
+    [text]
+        {"text": "The schedule is declared in main.mcs as a manifest."}
+    [text]
+        {"id": "last_count", "text": "$self.count"}
+    [button]
+        {"id": "refresh_btn", "text": "Refresh now", "onClick": "refresh"}
+</page>
+</view>
+
+<script>
+state:
+    count(Int): 0
+
+def refresh:
+    @flow:
+        data = await mcs.list_events()
+        self.count = len(data["events"])
+</script>

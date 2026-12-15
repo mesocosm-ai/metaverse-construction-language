@@ -1,0 +1,11 @@
+def read_note:
+    @desc: "Read note.txt through the host files port"
+    @return:
+        ok(Bool): "Whether the read succeeded"
+        code(String): "Stable error code on failure"
+        text(String): "File contents on success"
+    @flow:
+        result = files.read_text("capabilities/note.txt", encoding="utf-8")
+        if not result.ok:
+            return {"ok": False, "code": result.error.code, "text": ""}
+        return {"ok": True, "code": "", "text": result.value}
