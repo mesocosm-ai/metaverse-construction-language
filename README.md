@@ -13,7 +13,7 @@
 
 ![MCL social preview: Context is code, code is context.](assets/social-preview.png)
 
-MCL is an open-source language and core SDK for software that people and agents
+MCL is an open-source language and core SDK for software that human and Agents
 can read, change, run, and verify together. A Space keeps the interface, state,
 service methods, routes, data access, and capability calls in one
 agent-readable structure. The SDK compiles that structure, executes its methods,
