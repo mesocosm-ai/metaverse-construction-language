@@ -12,13 +12,13 @@
     "bench:adapter": "node --require ts-node/register/transpile-only bench/render-adapter-bench.ts"
   },
   "dependencies": {
-    "dompurify": "^3.4.10",
+    "dompurify": "^3.5.1",
     "echarts": "^6.0.0",
     "marked": "^18.0.5",
     "pyodide": "^0.23.4"
   },
   "devDependencies": {
-    "@types/dompurify": "^3.0.5",
+    "@types/dompurify": "^3.2.0",
     "@types/jsdom": "^28.0.3",
     "@types/marked": "^5.0.2",
     "jsdom": "^29.1.1",
