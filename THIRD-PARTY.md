@@ -13,11 +13,11 @@ Direct dependencies:
 
 | Package | Version | License | Scope |
 | :--- | :--- | :--- | :--- |
-| `dompurify` | 3.4.10 | MPL-2.0 OR Apache-2.0 | runtime |
-| `echarts` | 6.0.0 | Apache-2.0 | runtime |
+| `dompurify` | 3.5.1 | (MPL-2.0 OR Apache-2.0) | runtime |
+| `echarts` | 6.1.0 | Apache-2.0 | runtime |
 | `marked` | 18.0.5 | MIT | runtime |
 | `pyodide` | 0.23.4 | Apache-2.0 | runtime |
-| `@types/dompurify` | 3.0.5 | MIT | development |
+| `@types/dompurify` | 3.2.0 | MIT | development |
 | `@types/jsdom` | 28.0.3 | MIT | development |
 | `@types/marked` | 5.0.2 | MIT | development |
 | `jsdom` | 29.1.1 | MIT | development |
@@ -48,7 +48,7 @@ Resolved transitive dependencies from `browser/package-lock.json`:
 | `@tsconfig/node12` | 1.0.11 | MIT | dev |
 | `@tsconfig/node14` | 1.0.3 | MIT | dev |
 | `@tsconfig/node16` | 1.0.4 | MIT | dev |
-| `@types/dompurify` | 3.0.5 | MIT | dev |
+| `@types/dompurify` | 3.2.0 | MIT | dev |
 | `@types/jsdom` | 28.0.3 | MIT | dev |
 | `@types/marked` | 5.0.2 | MIT | dev |
 | `@types/node` | 25.7.0 | MIT | dev |
@@ -64,8 +64,8 @@ Resolved transitive dependencies from `browser/package-lock.json`:
 | `data-urls` | 7.0.0 | MIT | dev |
 | `decimal.js` | 10.6.0 | MIT | dev |
 | `diff` | 4.0.4 | BSD-3-Clause | dev |
-| `dompurify` | 3.4.10 | (MPL-2.0 OR Apache-2.0) | runtime |
-| `echarts` | 6.0.0 | Apache-2.0 | runtime |
+| `dompurify` | 3.5.1 | (MPL-2.0 OR Apache-2.0) | runtime |
+| `echarts` | 6.1.0 | Apache-2.0 | runtime |
 | `entities` | 8.0.0 | BSD-2-Clause | dev |
 | `html-encoding-sniffer` | 6.0.0 | MIT | dev |
 | `is-potential-custom-element-name` | 1.0.1 | MIT | dev |
@@ -80,7 +80,7 @@ Resolved transitive dependencies from `browser/package-lock.json`:
 | `pyodide` | 0.23.4 | Apache-2.0 | runtime |
 | `require-from-string` | 2.0.2 | MIT | dev |
 | `saxes` | 6.0.0 | ISC | dev |
-| `source-map-js` | 1.2.1 | BSD-3-Clause | dev |
+| `source-map-js` | 1.3.0 | BSD-3-Clause | dev |
 | `symbol-tree` | 3.2.4 | MIT | dev |
 | `tldts` | 7.0.30 | MIT | dev |
 | `tldts-core` | 7.0.30 | MIT | dev |
@@ -91,7 +91,7 @@ Resolved transitive dependencies from `browser/package-lock.json`:
 | `ts-node` | 10.9.2 | MIT | dev |
 | `tslib` | 2.3.0 | 0BSD | runtime |
 | `typescript` | 5.9.3 | Apache-2.0 | dev |
-| `undici` | 7.25.0 | MIT | dev |
+| `undici` | 7.30.5 | MIT | dev |
 | `undici-types` | 7.21.0 | MIT | dev |
 | `undici-types` | 7.25.0 | MIT | dev |
 | `v8-compile-cache-lib` | 3.0.1 | MIT | dev |
@@ -103,10 +103,10 @@ Resolved transitive dependencies from `browser/package-lock.json`:
 | `whatwg-url` | 16.0.1 | MIT | dev |
 | `whatwg-url` | 16.0.1 | MIT | dev |
 | `whatwg-url` | 5.0.0 | MIT | runtime |
-| `ws` | 8.20.1 | MIT | runtime |
+| `ws` | 8.23.2 | MIT | runtime |
 | `xml-name-validator` | 5.0.0 | Apache-2.0 | dev |
 | `xmlchars` | 2.2.0 | MIT | dev |
 | `yn` | 3.1.1 | MIT | dev |
-| `zrender` | 6.0.0 | BSD-3-Clause | runtime |
+| `zrender` | 6.1.0 | BSD-3-Clause | runtime |
 
 The full license text for each package is shipped in its npm package. Apache-2.0 and MPL-2.0 components retain their own notices and attribution. In particular, `dompurify` is dual-licensed under MPL-2.0 or Apache-2.0; this repository relies on the Apache-2.0 option. No third-party code is vendored into the source tree.
