@@ -11,6 +11,8 @@
 
 > **Context is code, code is context.**（上下文即代码，代码即上下文。）
 
+![MCL 社交预览图：Context is code, code is context.](assets/social-preview.png)
+
 MCL 是一门开源语言与核心 SDK，用来构建人和 Agent 能一起阅读、修改、运行和验证的
 软件。一个 Space 把界面、状态、服务方法、路由、数据访问和能力调用放在同一个
 Agent 可读的结构里。SDK 负责编译这个结构、执行其中的方法，并把状态补丁与数据补丁
