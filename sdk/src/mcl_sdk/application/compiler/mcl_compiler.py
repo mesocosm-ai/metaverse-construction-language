@@ -43,6 +43,24 @@ from ...domain.parser.registry import (
 from ...domain.parser.script_parser import ScriptBlockParser
 
 
+# Built-in components render their own markup with reserved ``mcl-`` class
+# names (``mcl-tab``, ``mcl-tab-list``, ``mcl-table-sort`` …). Those elements are
+# created by the renderer at run time, so the static view index built from the
+# page source cannot see them: a page rule that styles a component's internals
+# is live, even though no ``{"class": ...}`` in the view carries that name.
+# Dead-selector reporting must therefore stay silent for this namespace.
+COMPONENT_LIBRARY_CLASS_PREFIX = "mcl-"
+
+
+def is_component_library_class(class_value: str) -> bool:
+    """Whether a class selector may address renderer-owned component markup."""
+    return any(
+        part.startswith(COMPONENT_LIBRARY_CLASS_PREFIX)
+        for part in str(class_value or "").split(".")
+        if part
+    )
+
+
 THEME_VARIABLES = {
     "--mcl-color-text-primary": "#111111",
     "--mcl-color-text-secondary": "#666666",
@@ -815,7 +833,12 @@ class StyleCompiler:
             # selector), so every part must be present on the same node.
             target_nodes = self._resolve_selector_targets(selector_kind, identity_value)
             if selector_kind in (ChartSelectorKind.CLASS, ChartSelectorKind.ID) and not target_nodes:
-                if not (selector_kind == ChartSelectorKind.CLASS and self.has_dynamic_class_binding):
+                if selector_kind == ChartSelectorKind.CLASS and is_component_library_class(identity_value):
+                    # Renderer-owned namespace: the component draws these
+                    # elements itself, so an empty static index proves nothing.
+                    # The rule still compiles — only the "dead" claim is dropped.
+                    pass
+                elif not (selector_kind == ChartSelectorKind.CLASS and self.has_dynamic_class_binding):
                     # A page that binds ``"class": "$expr"`` can produce class
                     # names the compiler cannot see; it is not decidable there.
                     if self._is_pseudo_identity_trap(selector_kind, identity_value):
@@ -1019,6 +1042,13 @@ class StyleCompiler:
         return f"{kind}: {value}" in self.component_index.get("component", {})
 
     def _report_dead_selectors(self) -> None:
+        """Report leftover rules as an authoring hint, never as a page problem.
+
+        A rule may match nothing in the static view yet still be correct (a
+        renderer-owned ``mcl-`` class, a dynamically bound class, a style kept
+        for a sibling page), so this is information about dead source, not a
+        statement about whether the page renders.
+        """
         if not self._dead_selectors:
             return
         sample = ", ".join(
@@ -1029,10 +1059,12 @@ class StyleCompiler:
         self.diagnostics.append(
             self._make_diag(
                 "MCL-STYLE-002",
-                f"{len(self._dead_selectors)} 条样式规则匹配不到本页任何节点，不会生效：{sample}{suffix}。"
-                "常见原因是 class 名拼写不一致，或视图节点没有声明该 class（形如 "
-                "`[class: x]` 的写法并不产生 class 属性，请用 `[div]` + {\"class\": \"x\"}）。",
+                f"本页有 {len(self._dead_selectors)} 条样式规则没有匹配到任何视图节点，可能已废弃："
+                f"{sample}{suffix}。页面渲染不受影响，可择机清理；常见原因是 class 名拼写不一致，"
+                "或视图节点没有声明该 class（形如 `[class: x]` 的写法并不产生 class 属性，"
+                "请用 `[div]` + {\"class\": \"x\"}）。",
                 self._dead_selectors[0][4],
+                severity=DiagnosticSeverity.INFORMATION,
             )
         )
 
@@ -1081,11 +1113,12 @@ class StyleCompiler:
         code: str,
         message: str,
         source_range: Optional[SourceRange],
+        severity: DiagnosticSeverity = DiagnosticSeverity.WARNING,
     ) -> DiagnosticItem:
         return DiagnosticItem(
             diagnostic_id=uuid.uuid4().hex,
             code=code,
-            severity=DiagnosticSeverity.WARNING,
+            severity=severity,
             message=message,
             stage=DiagnosticStage.COMPILATION,
             source_range=source_range or SourceRange(start_line=1, start_col=0, end_line=1, end_col=0),

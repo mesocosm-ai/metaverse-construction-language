@@ -107,3 +107,34 @@ def test_component_selector_without_target_is_not_reported():
     # shared style blocks; only identity selectors and the pseudo-name trap warn.
     snapshot = _compile('[div]\n    {"class": "card"}', '[table]\n    color: red')
     assert "MCL-STYLE-002" not in _codes(snapshot)
+
+
+def test_component_library_classes_are_never_dead():
+    """``[tab_view]`` renders ``.mcl-tab*`` itself; a page override is live.
+
+    The static view index only sees classes written in the page source, so the
+    renderer-owned ``mcl-`` namespace must never be called dead — that false
+    positive surfaced as a blocking "Space is partially available" banner.
+    """
+    snapshot = _compile(
+        '[tab_view]\n    {"tabs": [{"key": "a", "label": "A"}], "active": "a"}',
+        '{"class":"mcl-tab-list"}\n    display: flex\n'
+        '{"class":"mcl-tab"}\n    color: #333\n'
+        '{"class":"mcl-tab"}:hover\n    color: #000\n'
+        '{"class":"mcl-tab-active"}\n    background: #fff',
+    )
+    assert "MCL-STYLE-002" not in _codes(snapshot)
+    # The rules still ship — only the "dead" claim is dropped.
+    css = snapshot.render_artifacts.style.css_text
+    assert ".mcl-tab-list" in css
+    assert ".mcl-tab-active" in css
+
+
+def test_dead_rule_is_information_not_a_warning():
+    """A leftover rule is authoring advice; it never blocks rendering."""
+    snapshot = _compile('[div]\n    {"class": "used"}', '{"class":"never_used"}\n    color: red')
+
+    item = next(item for item in snapshot.diagnostics if str(item.code) == "MCL-STYLE-002")
+    severity = item.severity.value if hasattr(item.severity, "value") else str(item.severity)
+    assert severity == "Information"
+    assert "页面渲染不受影响" in str(item.message)

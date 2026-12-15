@@ -6,6 +6,7 @@ import json
 import os
 import socketserver
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,7 +18,7 @@ from .spaces import ReferenceSpace, ReferenceSpaces
 from ..infrastructure.capabilities import CapabilityRuntime
 from ..domain.contract.events import normalize_event_binding
 from ..domain.contract.pages import PageRouteError, normalize_route
-from ..domain.contract.skill import agent_session_result
+from ..domain.contract.skill import agent_session_result, agent_session_state_result
 from ..host.filesystem import FileSpaceError
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -139,6 +140,16 @@ def _envelope(
     }
 
 
+def _agent_session_state_error(session_id: str, code: str, message: str) -> Dict[str, Any]:
+    """Fixed failure shape for the polling half of ``trigger_agent_session``."""
+    return agent_session_state_result(
+        success=False,
+        session_id=session_id,
+        error_code=code,
+        error_message=message,
+    )
+
+
 def _persist_space_response(host, space, response: Dict[str, Any]) -> None:
     """Persist only a dirty invoke, merging its patch into the document.
 
@@ -169,14 +180,15 @@ class ReferenceHost:
         )
         self.runtime = ReferenceRuntime(capabilities=capability_runtime)
         # The reference host has no in-process agent runtime. Forward
-        # trigger_agent_session to the loopback agent gateway published by
-        # the host MCL plugin; without one, keep the explicit unavailable error.
+        # trigger_agent_session to a loopback agent gateway; without one, keep
+        # the explicit unavailable error.
         self.runtime.executor.agent_session_executor = self._agent_session_executor
+        self.runtime.executor.agent_session_state_executor = self.agent_session_state
         self.token = token.strip()
         self.schedules: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
     def _agent_session_executor(self, request: Any, context: Dict[str, Any]) -> Dict[str, Any]:
-        state_dir = os.path.expanduser(os.environ.get("MCL_AGENT_GATEWAY_DIR", "~/.host/mcl-space"))
+        state_dir = os.path.expanduser(os.environ.get("MCL_AGENT_GATEWAY_DIR", "~/.mcl/state"))
         gateway_path = os.path.join(state_dir, "agent-gateway.json")
         try:
             with open(gateway_path, "r", encoding="utf-8") as handle:
@@ -203,8 +215,8 @@ class ReferenceHost:
             "model_id": getattr(request, "model_id", ""),
             "mode": getattr(request, "mode", "return_content"),
             "cwd": "",
-            # The plugin uses this to start the session in the workspace of
-            # the host session that triggered the MCS call.
+            # A gateway can use this to start the session in the workspace
+            # of the host session that triggered the MCS call.
             "initiator_session_id": str((context or {}).get("initiator_session_id") or ""),
         }
         space_id = str((context or {}).get("space_id") or "")
@@ -219,6 +231,11 @@ class ReferenceHost:
             headers={"content-type": "application/json", "authorization": "Bearer " + token},
         )
         try:
+            # The gateway answers as soon as the turn is queued, so this budget
+            # only has to cover the queue round trip. It stays generous because
+            # an un-upgraded gateway (one that still waits for the whole turn)
+            # must keep working instead of failing at a short deadline; the
+            # reply is read back through ``agent_session_state`` either way.
             with urllib.request.urlopen(http_request, timeout=300) as response:
                 result = json.loads(response.read().decode("utf-8") or "{}")
         except Exception as exc:  # noqa: BLE001 - surface the gateway failure verbatim
@@ -235,7 +252,7 @@ class ReferenceHost:
                 error_code="agent_gateway_error",
                 error_message="Agent gateway returned an invalid payload",
             )
-        return agent_session_result(
+        public = agent_session_result(
             success=bool(result.get("success")),
             mode=str(result.get("mode") or payload["mode"]),
             session_id=str(result.get("session_id") or ""),
@@ -245,6 +262,56 @@ class ReferenceHost:
             error_code=str(result.get("error_code") or ""),
             error_message=str(result.get("error_message") or ""),
         )
+        if bool(result.get("running")):
+            # Tells the executor this turn is still in flight so the Space can
+            # poll instead of reporting an empty reply.
+            public["_agent_session_detached"] = True
+        return public
+
+    def agent_session_state(self, session_id: str) -> Dict[str, Any]:
+        """Read one live Agent session's state from the local gateway.
+
+        This is the polling half of ``trigger_agent_session``: the gateway
+        answers immediately, the Space page calls this until ``status`` leaves
+        ``running``, and only then takes ``assistant_message``.
+        """
+        state_dir = os.path.expanduser(os.environ.get("MCL_AGENT_GATEWAY_DIR", "~/.mcl/state"))
+        try:
+            with open(os.path.join(state_dir, "agent-gateway.json"), "r", encoding="utf-8") as handle:
+                gateway = json.load(handle)
+        except (OSError, ValueError):
+            return _agent_session_state_error(
+                session_id, "agent_unavailable", "Agent session gateway is not configured"
+            )
+        url = str(gateway.get("url") or "").rstrip("/")
+        token = str(gateway.get("token") or "")
+        if not url or not token:
+            return _agent_session_state_error(
+                session_id, "agent_unavailable", "Agent session gateway is not configured"
+            )
+        query = urllib.parse.urlencode({"session_id": session_id})
+        http_request = urllib.request.Request(
+            f"{url}/agent-session?{query}",
+            method="GET",
+            headers={"authorization": "Bearer " + token},
+        )
+        try:
+            with urllib.request.urlopen(http_request, timeout=10) as response:
+                payload = json.loads(response.read().decode("utf-8") or "{}")
+        except Exception as exc:  # noqa: BLE001 - surface the gateway failure verbatim
+            return _agent_session_state_error(session_id, "agent_gateway_error", str(exc))
+        if not isinstance(payload, dict):
+            return _agent_session_state_error(
+                session_id, "agent_gateway_error", "Agent gateway returned an invalid payload"
+            )
+        return {
+            "success": bool(payload.get("success")),
+            "session_id": str(payload.get("session_id") or session_id),
+            "status": str(payload.get("status") or "unknown"),
+            "assistant_message": str(payload.get("assistant_message") or ""),
+            "error_code": str(payload.get("error_code") or ""),
+            "error_message": str(payload.get("error_message") or ""),
+        }
 
     def schedule_list(self, space_id: str) -> list:
         return list(self.schedules.get(space_id, {}).values())
@@ -552,6 +619,11 @@ def make_handler(host: ReferenceHost):
                 return
             if path == "/api/space/spaces":
                 self._send(200, {"spaces": _spaces_payload(host)})
+                return
+            if path == "/api/space/agent-session":
+                # Local polling endpoint: the Space page reads a triggered
+                # Agent turn back here instead of holding an invoke open.
+                self._send(200, host.agent_session_state(str(query.get("session_id") or "")))
                 return
             if path == "/api/internal/mcl/capabilities":
                 runtime = host.runtime

@@ -15,9 +15,11 @@ SKILL_RESERVED_METHOD_NAMES: Set[str] = {
     "call",
     "get_state",
     "trigger_agent_session",
+    "agent_session_state",
 }
 AGENT_SESSION_MODES: Set[str] = {"return_content", "initiate_only"}
 AGENT_SESSION_PARAMETERS: Set[str] = {"user_prompt", "session_id", "mode", "model_id"}
+AGENT_SESSION_STATE_PARAMETERS: Set[str] = {"session_id"}
 SKILL_METHOD_NAME_PATTERN = re.compile(r"^[A-Za-z_]\w*$")
 
 
@@ -220,24 +222,24 @@ def validate_skill_dir_name(dir_name: str) -> str:
     return value
 
 
-# an agent host skill 命名：kebab-case（小写、连字符分隔、无连续/首尾连字符）。
-host_SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+# Skill 命名：kebab-case（小写、连字符分隔、无连续/首尾连字符）。
+SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
-def validate_host_skill_name(name: str) -> str:
+def validate_skill_name(name: str) -> str:
     value = str(name or "").strip()
     if not value:
         raise ValueError("Skill 名不能为空")
-    if not host_SKILL_NAME_PATTERN.fullmatch(value):
+    if not SKILL_NAME_PATTERN.fullmatch(value):
         raise ValueError("Skill 名必须为 kebab-case（小写字母/数字，连字符分隔）")
     return value
 
 
-def to_host_skill_name(dir_name: str) -> str:
-    """把 a host 的目录名规范化为 host 可接受的 kebab-case skill 名。
+def to_skill_name(dir_name: str) -> str:
+    """把目录名规范化为 kebab-case skill 名。
 
     仅做确定性改写（小写、下划线→连字符、折叠连续连字符、去首尾连字符），
-    因此 ``dir_name`` 与 host skill 名一一对应，无需目录重命名。
+    因此 ``dir_name`` 与 skill 名一一对应，无需目录重命名。
     """
     value = str(dir_name or "").strip().lower()
     value = value.replace("_", "-")
@@ -259,8 +261,8 @@ def build_skill_markdown(
     when_to_use: str | None = None,
     disable_model_invocation: bool | None = None,
 ) -> str:
-    """生成 host 兼容的 SKILL.md（YAML frontmatter + 正文）。"""
-    lines = ["---", f"name: {validate_host_skill_name(name)}"]
+    """生成带 YAML frontmatter 的 SKILL.md。"""
+    lines = ["---", f"name: {validate_skill_name(name)}"]
     if description:
         lines.append(f"description: {_yaml_scalar(description)}")
     if when_to_use:
@@ -349,6 +351,8 @@ class _SkillFlowTransformer(ast.NodeTransformer):
         keywords = {item.arg: item for item in node.keywords if item.arg}
         if bridge_tag.endswith("trigger_agent_session"):
             self._validate_agent_session_call(node, keywords)
+        elif bridge_tag.endswith("agent_session_state"):
+            self._validate_agent_session_state_call(node, keywords)
         elif bridge_tag.endswith("call_mcp"):
             self._validate_mcp_call(keywords)
         else:
@@ -371,6 +375,10 @@ class _SkillFlowTransformer(ast.NodeTransformer):
             return "builtin:self.trigger_agent_session"
         if isinstance(func.value, ast.Name) and func.value.id == "mcs" and func.attr == "trigger_agent_session":
             return "builtin:mcs.trigger_agent_session"
+        if isinstance(func.value, ast.Name) and func.value.id == "self" and func.attr == "agent_session_state":
+            return "builtin:self.agent_session_state"
+        if isinstance(func.value, ast.Name) and func.value.id == "mcs" and func.attr == "agent_session_state":
+            return "builtin:mcs.agent_session_state"
         return None
 
     def _validate_agent_session_call(self, node: ast.Call, keywords: Dict[str, ast.keyword]) -> None:
@@ -389,6 +397,15 @@ class _SkillFlowTransformer(ast.NodeTransformer):
             mode_value = mode_keyword.value.value
             if mode_value not in AGENT_SESSION_MODES:
                 self._append_agent("003", "Error", "trigger_agent_session 的 mode 只允许 return_content 或 initiate_only")
+
+    def _validate_agent_session_state_call(self, node: ast.Call, keywords: Dict[str, ast.keyword]) -> None:
+        if node.args or any(item.arg is None for item in node.keywords):
+            self._append_agent("011", "Error", "agent_session_state 只允许关键字参数")
+        for name in keywords:
+            if name not in AGENT_SESSION_STATE_PARAMETERS:
+                self._append_agent("012", "Error", f"agent_session_state 不支持参数 {name}")
+        if "session_id" not in keywords:
+            self._append_agent("013", "Error", "agent_session_state 缺少 session_id")
 
     def _validate_mcp_call(self, keywords: Dict[str, ast.keyword]) -> None:
         for name, pattern in (
@@ -486,3 +503,62 @@ class _SkillFlowTransformer(ast.NodeTransformer):
                 message=message,
             )
         )
+
+def agent_session_state_result(
+    *,
+    success: bool,
+    session_id: str = "",
+    status: str = "unknown",
+    assistant_message: str = "",
+    error_code: str = "",
+    error_message: str = "",
+) -> Dict[str, Any]:
+    """Return the fixed agent_session_state object. Failures never carry content."""
+    if not success:
+        return {
+            "success": False,
+            "session_id": session_id,
+            "status": "unknown",
+            "assistant_message": "",
+            "error_code": error_code,
+            "error_message": error_message,
+        }
+    return {
+        "success": True,
+        "session_id": session_id,
+        "status": status if status in {"running", "idle", "unknown"} else "unknown",
+        "assistant_message": assistant_message,
+        "error_code": "",
+        "error_message": "",
+    }
+
+
+def parse_agent_session_state_call(
+    raw: Dict[str, Any],
+) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Validate a keyword call for agent_session_state."""
+    if not isinstance(raw, dict):
+        return None, agent_session_state_result(
+            success=False,
+            error_code="agent_unavailable",
+            error_message="agent_session_state accepts keyword arguments only",
+        )
+    # The structured interpreter dispatches ``self.<builtin>(...)`` through the
+    # method-call convention, which binds the keywords into one ``args`` dict.
+    if set(raw) == {"args"} and isinstance(raw.get("args"), dict):
+        raw = raw["args"]
+    unknown = sorted(key for key in raw if key not in AGENT_SESSION_STATE_PARAMETERS)
+    if unknown:
+        return None, agent_session_state_result(
+            success=False,
+            error_code="agent_unavailable",
+            error_message=f"agent_session_state does not support parameter {unknown[0]}",
+        )
+    session_raw = raw.get("session_id", "")
+    if not isinstance(session_raw, str) or session_raw.strip() == "":
+        return None, agent_session_state_result(
+            success=False,
+            error_code="invalid_session_id",
+            error_message="session_id must be a non-empty string",
+        )
+    return session_raw.strip(), None

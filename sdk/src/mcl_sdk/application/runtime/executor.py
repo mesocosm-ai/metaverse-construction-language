@@ -45,7 +45,9 @@ from ...domain.contract.skill import (
     SkillExecutionResult,
     SkillInvocationPayload,
     agent_session_result,
+    agent_session_state_result,
     parse_agent_session_call,
+    parse_agent_session_state_call,
 )
 from ...infrastructure.repository.snapshot_repo import SnapshotRepository
 
@@ -113,7 +115,7 @@ class _ServiceBridge:
     is a service-namespace method call.
     """
 
-    _BUILTINS = frozenset({"execute_skill", "call_mcp", "trigger_agent_session", "get_view_component"})
+    _BUILTINS = frozenset({"execute_skill", "call_mcp", "trigger_agent_session", "agent_session_state", "get_view_component"})
 
     def __init__(self, call_service: Callable[..., Any], sandbox: Any) -> None:
         self._call_service = call_service
@@ -750,6 +752,7 @@ class _SandboxState:
         "execute_skill",
         "call_mcp",
         "trigger_agent_session",
+        "agent_session_state",
         "get_view_component",
         "_state_callback",
         "_space_keys",
@@ -1077,6 +1080,7 @@ class MCSExecutionRuntime:
         skill_executor: Optional[Callable[[SkillInvocationPayload, Dict[str, Any]], Dict[str, Any]]] = None,
         mcp_executor: Optional[Callable[[McpInvocationPayload, Dict[str, Any]], Dict[str, Any]]] = None,
         agent_session_executor: Optional[Callable[[AgentSessionInvocationPayload, Dict[str, Any]], Dict[str, Any]]] = None,
+        agent_session_state_executor: Optional[Callable[[str], Dict[str, Any]]] = None,
         capabilities: Any = None,
         engine: Optional[str] = None,
         compat_imports: Optional[bool] = None,
@@ -1089,6 +1093,7 @@ class MCSExecutionRuntime:
         self.skill_executor = skill_executor or self._unsupported_skill_executor
         self.mcp_executor = mcp_executor or self._unsupported_mcp_executor
         self.agent_session_executor = agent_session_executor or self._unsupported_agent_session_executor
+        self.agent_session_state_executor = agent_session_state_executor or self._unsupported_agent_session_state_executor
         # Host capability ports (``None`` = unconfigured: every port fails with
         # CAPABILITY_UNAVAILABLE).  Built by the host from MCL_CAP_* env vars.
         self.capabilities = capabilities
@@ -1809,10 +1814,34 @@ class MCSExecutionRuntime:
             )
             return public
 
+        def agent_session_state(**payload: Any):
+            session_id, error = parse_agent_session_state_call(payload)
+            if error is not None or session_id is None:
+                return error
+            try:
+                raw = self.agent_session_state_executor(session_id)
+            except Exception as exc:  # noqa: BLE001 - stable error contract for the page
+                return agent_session_state_result(
+                    success=False,
+                    session_id=session_id,
+                    error_code="agent_state_failed",
+                    error_message=str(exc),
+                )
+            result = dict(raw or {})
+            return agent_session_state_result(
+                success=bool(result.get("success")),
+                session_id=str(result.get("session_id") or session_id),
+                status=str(result.get("status") or "unknown"),
+                assistant_message=str(result.get("assistant_message") or ""),
+                error_code=str(result.get("error_code") or ""),
+                error_message=str(result.get("error_message") or ""),
+            )
+
         self_obj.call = call_mcs
         self_obj.execute_skill = execute_skill
         self_obj.call_mcp = call_mcp
         self_obj.trigger_agent_session = trigger_agent_session
+        self_obj.agent_session_state = agent_session_state
         self_obj.get_view_component = get_view_component
         for available_method_name in current_methods:
             setattr(
@@ -2023,6 +2052,7 @@ class MCSExecutionRuntime:
             "__mcs_execute_skill__": self_obj.execute_skill,
             "__mcs_call_mcp__": self_obj.call_mcp,
             "__mcs_trigger_agent_session__": self_obj.trigger_agent_session,
+            "__mcs_agent_session_state__": self_obj.agent_session_state,
             "float": float,
             "int": int,
             "str": str,
@@ -2221,6 +2251,16 @@ class MCSExecutionRuntime:
         code = re.sub(
             r"\bawait\s+self\.trigger_agent_session\(",
             "self.trigger_agent_session(",
+            code,
+        )
+        code = re.sub(
+            r"(?:await\s+)?mcs\.agent_session_state\(",
+            "__mcs_agent_session_state__(",
+            code,
+        )
+        code = re.sub(
+            r"\bawait\s+self\.agent_session_state\(",
+            "self.agent_session_state(",
             code,
         )
         code = re.sub(
@@ -2451,6 +2491,14 @@ class MCSExecutionRuntime:
         return agent_session_result(
             success=False,
             mode=payload.mode,
+            error_code="agent_unavailable",
+            error_message="Agent session gateway is not configured",
+        )
+
+    def _unsupported_agent_session_state_executor(self, session_id: str) -> Dict[str, Any]:
+        return agent_session_state_result(
+            success=False,
+            session_id=session_id,
             error_code="agent_unavailable",
             error_message="Agent session gateway is not configured",
         )
