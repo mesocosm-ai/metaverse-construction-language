@@ -97,26 +97,35 @@ def check_increment(base: str) -> list[str]:
     pre-existing violation forever and says nothing about *this* push. Running
     the same patterns over added lines catches a key the moment it is introduced
     and names the file and line that introduced it.
+
+    Each commit is diffed against its own parent rather than diffing the range
+    as a whole. A key added in one commit and deleted in a later one nets out to
+    nothing in `base..HEAD`, yet it is in the history of the push and has to be
+    treated as leaked.
     """
     errors: list[str] = []
-    diff = _git("diff", "--unified=0", "--no-color", base, "HEAD")
-    current = ""
-    line_number = 0
-    for line in diff.splitlines():
-        if line.startswith("+++ b/"):
-            current = line[6:]
-            continue
-        if line.startswith("@@"):
-            match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)", line)
-            line_number = int(match.group(1)) if match else 0
-            continue
-        if not line.startswith("+") or line.startswith("+++"):
-            continue
-        added = line[1:]
-        for label, pattern in SECRET_ONLY:
-            if pattern.search(added):
-                errors.append(f"{current}:{line_number}: new forbidden text ({label})")
-        line_number += 1
+    commits = _git("rev-list", "--reverse", f"{base}..HEAD").split()
+    for commit in commits:
+        diff = _git("show", "--unified=0", "--no-color", "--format=%h %s", commit)
+        current = ""
+        line_number = 0
+        for line in diff.splitlines():
+            if line.startswith("+++ b/"):
+                current = line[6:]
+                continue
+            if line.startswith("@@"):
+                match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)", line)
+                line_number = int(match.group(1)) if match else 0
+                continue
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            added = line[1:]
+            for label, pattern in SECRET_ONLY:
+                if pattern.search(added):
+                    errors.append(
+                        f"{current}:{line_number}: forbidden text added in {commit[:9]} ({label})"
+                    )
+            line_number += 1
 
     for commit in _git("log", "--format=%H %s", f"{base}..HEAD").splitlines():
         for label, pattern in SECRET_ONLY:
