@@ -41,6 +41,8 @@ jobs:
           python scripts/generate-renderer-capability.py --check
       - name: Check the shipped file-icon assets
         run: python scripts/build_file_icons.py --check
+      - name: Check release inputs
+        run: python scripts/check_release.py
       - name: Verify examples
         run: python scripts/verify_examples.py
 
@@ -67,6 +69,8 @@ jobs:
         run: npm test
       - name: Build the renderer
         run: npm run build
+      - name: Check the publishable tarball contents
+        run: python3 "$GITHUB_WORKSPACE/scripts/check_npm_tarball.py" --pack-dir "$GITHUB_WORKSPACE/browser"
 
   hygiene:
     name: Repository hygiene

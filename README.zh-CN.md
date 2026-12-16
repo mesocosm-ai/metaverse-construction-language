@@ -2,6 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![CI](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml/badge.svg)](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml)
+[![Release](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/release.yml/badge.svg)](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/release.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Node.js 20 or 22](https://img.shields.io/badge/node-20%20%7C%2022-green.svg)](https://nodejs.org/)
 [![SDK 0.7.0](https://img.shields.io/badge/sdk-0.7.0-blue.svg)](https://www.mesocosm.im/zh/docs/sdk/python)

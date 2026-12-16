@@ -66,11 +66,27 @@ the public tags are the source of truth.
 
 ```sh
 python scripts/check_repo_hygiene.py
+python scripts/check_release.py
 python scripts/verify_examples.py
+python scripts/build_file_icons.py --check
 python -m pytest sdk -q
 python sdk/tests/run_golden_cases.py
 cd browser && npm ci && npm test && npm run build
 ```
+
+`check_release.py` keeps the version numbers, the changelog, and this document
+in agreement, so a release tag cannot point at artifacts that disagree with the
+tree. The file-icon check compares asset contents against the checked-in
+`SHA256SUMS` baseline, so an edited source without regenerated rasters fails CI
+rather than shipping stale icons.
+
+The same gates run in
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) on every push and pull
+request: the Python matrix (3.11 / 3.12 / 3.13), the Node matrix (20 / 22),
+generated-artifact drift, the icon baseline, repository hygiene, and the
+publishable npm tarball. Publishing is a separate, tag-driven workflow; the
+process, the one-time registry setup, and the rollback rules are documented in
+[`.github/RELEASING.md`](../.github/RELEASING.md).
 
 ## GitHub settings
 
