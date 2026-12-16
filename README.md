@@ -235,6 +235,12 @@ browser package.
 
 ### 1. Install the SDK from source
 
+Install from PyPI:
+
+```sh
+pip install mcl-sdk
+```
+
 Until the first registry release, install the packages from this repository.
 
 ```sh
