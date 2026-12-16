@@ -14,6 +14,16 @@ into IR and returns state and data patches; this renderer consumes that output.
 npm install @mcl/browser-renderer
 ```
 
+The package is not on the public registry yet. Until the first release, install
+it from this repository with a workspace or `file:` dependency, or build it
+locally:
+
+```sh
+cd browser
+npm ci
+npm run build
+```
+
 Part of the [MCL core SDK](https://github.com/mesocosm-ai/metaverse-construction-language).
 The Python side is the [`mcl-sdk`](https://pypi.org/project/mcl-sdk/) package.
 

@@ -65,13 +65,18 @@ the public tags are the source of truth.
 ## Verification
 
 ```sh
-python scripts/check_repo_hygiene.py
+python scripts/check_repo_hygiene.py      # tree + the pushed increment
+python scripts/check_markdown.py          # fences, heading levels, tables
+python scripts/check_docs.py              # translations and install commands
+python scripts/check_licenses.py          # attribution and copyleft
 python scripts/check_release.py
 python scripts/verify_examples.py
 python scripts/build_file_icons.py --check
 python -m pytest sdk -q
 python sdk/tests/run_golden_cases.py
 cd browser && npm ci && npm test && npm run build
+python scripts/check_dist_build.py        # build output matches src
+./scripts/run_page_smoke.sh               # a compiled page through the renderer
 ```
 
 `check_release.py` keeps the version numbers, the changelog, and this document
@@ -80,13 +85,34 @@ tree. The file-icon check compares asset contents against the checked-in
 `SHA256SUMS` baseline, so an edited source without regenerated rasters fails CI
 rather than shipping stale icons.
 
+`check_repo_hygiene.py` scans the tracked tree on every run and, when given a
+base commit, the added lines of that increment separately. That split matters:
+the tree scan is a superset of committed content, but only the increment scan
+can say *which push* introduced a key, and only it stays useful once a
+violation is already in history.
+
+`check_dist_build.py` compares `browser/dist` against `browser/src` after a
+build. `dist/` is generated and git-ignored, so drift cannot be found by
+diffing against a committed copy — but `tsc` never deletes the output of a
+removed source, and `package.json` publishes the whole `dist/` directory, so an
+orphaned module would ship to npm with nothing behind it. The build now clears
+`dist/` first (`npm run clean`), and the check fails if an orphan reappears.
+
+`run_page_smoke.sh` is the only test that renders a real compiled page: it
+starts the reference host on a committed example Space, renders the IR the SDK
+emits, clicks the page's button, and asserts the round trip through the host.
+The renderer unit suite feeds hand-written IR, so it cannot catch a contract
+change on its own.
+
 The same gates run in
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) on every push and pull
 request: the Python matrix (3.11 / 3.12 / 3.13), the Node matrix (20 / 22),
-generated-artifact drift, the icon baseline, repository hygiene, and the
-publishable npm tarball. Publishing is a separate, tag-driven workflow; the
-process, the one-time registry setup, and the rollback rules are documented in
-[`.github/RELEASING.md`](../.github/RELEASING.md).
+generated-artifact drift, the icon baseline, repository hygiene, the
+publishable npm tarball, the documentation and licensing checks, and a real page
+smoke test. The renderer benchmarks run on manual dispatch only, because their
+numbers vary per runner and must never gate a merge. Publishing is a separate,
+tag-driven workflow; the process, the one-time registry setup, and the rollback
+rules are documented in [`.github/RELEASING.md`](../.github/RELEASING.md).
 
 ## GitHub settings
 

@@ -45,6 +45,20 @@ jobs:
         run: python scripts/check_release.py
       - name: Verify examples
         run: python scripts/verify_examples.py
+      - name: Build the distribution and install it into a clean environment
+        # Packaging regressions (a module missing from the wheel, a broken
+        # console entry point) only show up after an install, so build the same
+        # artifacts the release workflow would and import them from outside the
+        # checkout.
+        run: |
+          python -m pip install --quiet build
+          python -m build --sdist --wheel sdk --outdir "$RUNNER_TEMP/dist"
+          python -m venv "$RUNNER_TEMP/pkg-venv"
+          "$RUNNER_TEMP/pkg-venv/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/pkg-venv/bin/python" -c "import mcl_sdk; print('import ok:', mcl_sdk.__file__)"
+          "$RUNNER_TEMP/pkg-venv/bin/python" -m mcl_sdk.server --help
+          "$RUNNER_TEMP/pkg-venv/bin/mcl-space-host" --help
 
   browser:
     name: Browser (Node ${{ matrix.node }})
@@ -69,16 +83,95 @@ jobs:
         run: npm test
       - name: Build the renderer
         run: npm run build
+      - name: Check the build output matches the sources
+        run: python3 "$GITHUB_WORKSPACE/scripts/check_dist_build.py" --package-dir "$GITHUB_WORKSPACE/browser"
       - name: Check the publishable tarball contents
         run: python3 "$GITHUB_WORKSPACE/scripts/check_npm_tarball.py" --pack-dir "$GITHUB_WORKSPACE/browser"
 
-  hygiene:
-    name: Repository hygiene
+  smoke:
+    # A real compiled page through the renderer. Only one Node version: this
+    # checks the contract between the SDK and the renderer, not the runtime.
+    name: Page smoke (Node 22, Python 3.11)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Check tracked files, secrets, host content, and local links
-        run: python scripts/check_repo_hygiene.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: browser/package-lock.json
+      - name: Install the renderer
+        working-directory: browser
+        run: npm ci
+      - name: Render a compiled Space page and invoke the host
+        env:
+          MCL_SMOKE_PYTHON: python
+        run: ./scripts/run_page_smoke.sh
+
+  bench:
+    # Manual only: the numbers vary per runner, so they are reported and never
+    # asserted. Run from Actions -> CI -> Run workflow.
+    name: Renderer bench (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: browser/package-lock.json
+      - name: Install the renderer
+        working-directory: browser
+        run: npm ci
+      - name: Render bench
+        working-directory: browser
+        run: npm run bench:render
+      - name: Adapter bench
+        working-directory: browser
+        run: npm run bench:adapter
+
+  docs:
+    name: Documentation and licensing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check Markdown structure
+        run: python scripts/check_markdown.py
+      - name: Check translations and published install commands
+        run: python scripts/check_docs.py
+      - name: Check third-party attribution and licenses
+        run: python scripts/check_licenses.py
+
+  hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The increment scan diffs the pushed range, which a shallow clone
+          # cannot resolve.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check tracked files, host content, and local links
+        run: python scripts/check_repo_hygiene.py --tree-only
+      - name: Scan the pushed increment for secrets
+        # The whole-tree scan cannot say what *this* push introduced, and a
+        # shallow checkout has no base commit to diff against.
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE_SHA" ] || ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            echo "::error::no base commit to diff against ($BASE_SHA); fetch deeper history"
+            exit 1
+          fi
+          python scripts/check_repo_hygiene.py --increment-only --increment-base "$BASE_SHA"

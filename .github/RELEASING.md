@@ -43,10 +43,15 @@ Anything that fails earlier stops the chain: a bad tag never reaches a registry.
 
    ```sh
    python scripts/check_release.py
-   python scripts/check_repo_hygiene.py
+   python scripts/check_repo_hygiene.py --tree-only
+   python scripts/check_markdown.py
+   python scripts/check_docs.py
+   python scripts/check_licenses.py
    python scripts/verify_examples.py
    python -m pytest sdk -q
    cd browser && npm ci && npm test && npm run build
+   python scripts/check_dist_build.py
+   ./scripts/run_page_smoke.sh
    ```
 
 4. Merge, confirm CI is green on `main`.
@@ -66,6 +71,27 @@ Anything that fails earlier stops the chain: a bad tag never reaches a registry.
 To exercise build and verification without publishing, run the workflow manually
 (**Actions → Release → Run workflow**) with a tag and `publish` left `false`. That
 builds, verifies, and uploads artifacts but stops before the registries.
+
+## What blocks a merge
+
+CI runs six jobs on every push and pull request. Each one fails on its own
+concern, so a red run names the gate that broke:
+
+| Job | Blocks on |
+| :--- | :--- |
+| `sdk` | Tests on Python 3.11 / 3.12 / 3.13, golden cases, generated-contract and file-icon drift, release inputs, examples, and a clean-venv install of the built wheel |
+| `browser` | Tests on Node 20 / 22, build, build output that does not match `src`, and the publishable npm tarball |
+| `smoke` | A compiled example page rendering through the renderer and round-tripping a click through the host |
+| `docs` | Markdown structure, translation pairing, published install commands, third-party attribution and copyleft |
+| `hygiene` | Tracked-tree artifacts, secrets and broken links, plus a separate scan of the pushed increment |
+| `bench` | Nothing — manual dispatch only; benchmark numbers vary per runner |
+
+The increment scan exists because the tree scan cannot say what a push
+introduced. A key committed before the gate existed would keep the tree scan red
+forever while the increment scan stays silent about it, and the reverse: a new
+key is reported against the push that added it. Keep history fetchable
+(`fetch-depth: 0` in the workflow) or the job fails loudly rather than passing
+on an empty diff.
 
 ## Version skew and rollback
 
