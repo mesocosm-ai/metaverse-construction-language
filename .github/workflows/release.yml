@@ -199,7 +199,12 @@ jobs:
     name: Publish packages
     needs: [verify, build]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/') || inputs.publish
+    # Registries are opt-in through the repository variable PUBLISH_TO_REGISTRIES
+    # (Settings -> Secrets and variables -> Actions -> Variables). Until the PyPI
+    # trusted publisher and the npm token exist, a tag builds and verifies both
+    # packages and still creates the GitHub Release; it does not try to publish
+    # and fail. Set the variable to `true` once both registries are wired up.
+    if: (startsWith(github.ref, 'refs/tags/') && vars.PUBLISH_TO_REGISTRIES == 'true') || inputs.publish
     environment:
       name: release
     permissions:
@@ -241,9 +246,17 @@ jobs:
 
   github-release:
     name: Create the GitHub Release
-    needs: [verify, publish]
+    # A GitHub Release is not a registry publication: it must still happen when
+    # publishing is disabled (PUBLISH_TO_REGISTRIES unset), so this job waits for
+    # verify and build only and tolerates a skipped publish job.
+    needs: [verify, build, publish]
+    if: |
+      always()
+      && needs.verify.result == 'success'
+      && needs.build.result == 'success'
+      && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+      && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
     steps:
@@ -257,14 +270,21 @@ jobs:
           name: release-artifacts
           path: dist
 
-      - name: Extract the changelog section for this version
+      - name: Assemble the release notes
+        # Bilingual notes live in docs/release-notes/<tag>.md and are the source
+        # of truth for a release. The changelog section is appended (or used
+        # alone when no note file exists yet) so the Release never claims
+        # something the changelog does not.
         run: |
-          python - "${{ needs.verify.outputs.sdk_version }}" <<'PY'
+          python - "${{ needs.verify.outputs.tag }}" "${{ needs.verify.outputs.sdk_version }}" <<'PY'
           import re
+          import subprocess
           import sys
           from pathlib import Path
 
-          version = sys.argv[1]
+          tag, version = sys.argv[1], sys.argv[2]
+          note_path = Path("docs/release-notes") / f"{tag}.md"
+
           text = Path("sdk/CHANGELOG.md").read_text(encoding="utf-8")
           match = re.search(
               rf"^##\s+{re.escape(version)}[^\n]*\n(.*?)(?=^##\s|\Z)",
@@ -274,12 +294,18 @@ jobs:
           if not match:
               print(f"no changelog section for {version}", file=sys.stderr)
               sys.exit(1)
-          Path("release-notes.md").write_text(
-              f"## mcl-sdk {version}\n\n" + match.group(1).strip() + "\n",
-              encoding="utf-8",
-          )
-          print("release notes:")
-          print(match.group(1).strip()[:400])
+          changelog = match.group(1).strip()
+
+          if note_path.is_file():
+              body = note_path.read_text(encoding="utf-8").strip()
+              body += "\n\n---\n\n## Changelog\n\n" + changelog + "\n"
+              print(f"using {note_path} plus the changelog section")
+          else:
+              body = f"## mcl-sdk {version}\n\n" + changelog + "\n"
+              print(f"no {note_path}; using the changelog section alone")
+
+          Path("release-notes.md").write_text(body, encoding="utf-8")
+          print(f"release notes: {len(body)} characters")
           PY
 
       - name: Create the release
