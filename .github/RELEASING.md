@@ -25,9 +25,15 @@ Pushing a tag that matches `v<major>.<minor>.<patch>` triggers
    packs the renderer and asserts the npm tarball contains only `dist/`,
    `package.json`, `README.md`, and `LICENSE`.
 3. **publish** — publishes to PyPI (trusted publishing, no token in the repo) and
-   npm (`NPM_TOKEN` secret). Runs in the `release` environment.
-4. **github-release** — extracts the changelog section for the version and creates
-   the Release with the built artifacts attached.
+   npm (`NPM_TOKEN` secret). Runs in the `release` environment. This job is
+   **opt-in**: it only runs when the repository variable `PUBLISH_TO_REGISTRIES`
+   is `true`, so a tag on a repository without those credentials builds and
+   verifies both packages and stops there instead of failing.
+4. **github-release** — assembles the Release body from
+   `docs/release-notes/<tag>.md` (English and Chinese, the source of truth for a
+   release) and appends the matching changelog section. Runs whenever verify and
+   build succeeded, whether or not `publish` ran, and attaches the built
+   artifacts.
 
 Anything that fails earlier stops the chain: a bad tag never reaches a registry.
 
@@ -39,7 +45,11 @@ Anything that fails earlier stops the chain: a bad tag never reaches a registry.
    - `sdk/CHANGELOG.md` (add a `## x.y.z — YYYY-MM-DD` section at the top)
    - `docs/open-source-scope.md` (the version baseline table)
    - `browser/package.json` (+ `browser/package-lock.json`) when the renderer ships
-3. Run the checks locally:
+3. Write the bilingual Release notes at `docs/release-notes/v<version>.md`: one
+   English and one Chinese section, each covering what problem the release
+   solves, what changed, both install paths, upgrade and rollback, and the known
+   limitations. The Release workflow uses this file verbatim.
+4. Run the checks locally:
 
    ```sh
    python scripts/check_release.py
@@ -54,15 +64,15 @@ Anything that fails earlier stops the chain: a bad tag never reaches a registry.
    ./scripts/run_page_smoke.sh
    ```
 
-4. Merge, confirm CI is green on `main`.
-5. Tag and push:
+5. Merge, confirm CI is green on `main`.
+6. Tag and push:
 
    ```sh
    git tag -a v0.7.0 -m "mcl-sdk 0.7.0"
    git push origin v0.7.0
    ```
 
-6. Watch the Release workflow. If `publish` fails after PyPI succeeded, do **not**
+7. Watch the Release workflow. If `publish` fails after PyPI succeeded, do **not**
    re-run the whole workflow — fix forward with a patch version, or re-run only
    the failed job if the registry accepted nothing.
 
@@ -114,37 +124,44 @@ on an empty diff.
 
 ## One-time repository setup
 
-These are required before the first published release and cannot be done from
-the repository tree. **None of them are configured yet** (checked: the
-repository has no environments and no Actions secrets), so a tag currently stops
-at the `publish` job instead of publishing.
+These are required before the first **registry** release and cannot be done from
+the repository tree. As of the first tag (`v0.7.0`) none of them are configured:
+the repository has no environments and no Actions secrets, so `PUBLISH_TO_REGISTRIES`
+is unset and a tag builds, verifies, and releases without touching a registry.
+
+To turn registry publishing on, do all three and then set the variable:
 
 - **PyPI trusted publisher** — on PyPI, add a pending publisher for `mcl-sdk`
   pointing at this repository, workflow `release.yml`, environment `release`.
 - **`release` environment** — create it under **Settings → Environments**. The
   workflow already targets it. Add **required reviewers** if you want a manual
-  gate; without it, pushing a tag starts publishing immediately (see the warning
-  below).
+  gate; without it, a tag starts publishing immediately (see the warning below).
 - **npm scope and token** — confirm the `@mcl` scope is owned by the publishing
   account, then store a granular access token with publish rights as the
   `NPM_TOKEN` repository secret. Without it, the npm publish step fails and the
   PyPI publish before it may already have succeeded — check the run before
   re-tagging.
+- **`PUBLISH_TO_REGISTRIES`** — set the repository variable (Settings → Secrets
+  and variables → Actions → Variables) to `true`. This is the switch that makes a
+  tag publish. Leave it unset and tags only build, verify, and release.
 - **Branch protection on `main`** — enable once the repository is public
   (GitHub returns `403` on private repositories for the free plan): require CI,
   forbid force pushes.
 
-> **Pushing a tag publishes.** A tag push is not a dry run: `verify` and `build`
-> pass, then `publish` runs against the registries. Use the manual dispatch with
+> **Pushing a tag publishes when `PUBLISH_TO_REGISTRIES` is `true`.** With the
+> variable set, a tag push is not a dry run: `verify` and `build` pass, then
+> `publish` runs against the registries. Use the manual dispatch with
 > `publish: false` to exercise the pipeline without publishing. Add required
 > reviewers to the `release` environment if you want a human confirmation step
 > between the tag and the registries.
 
 ## After a release
 
-- Verify from a clean machine, not a development checkout:
-  `pip install mcl-sdk==<version>` and `npm i @mcl/browser-renderer@<version>`,
-  then run the README quick start.
-- Confirm the Release artifacts, the tag, and both registries report the same
-  version.
+- Verify from a clean machine, not a development checkout. While
+  `PUBLISH_TO_REGISTRIES` is unset, install from the Release artifacts and the
+  repository, exactly as the release notes describe. Once the registries are on,
+  use `pip install mcl-sdk==<version>` and
+  `npm i @mcl/browser-renderer@<version>` and then run the README quick start.
+- Confirm the Release artifacts and the tag report the same version, and — once
+  publishing is enabled — that both registries do too.
 - Record the tag, artifact links, and date in the project context.
