@@ -2,8 +2,34 @@
   "name": "@mcl/browser-renderer",
   "version": "1.3.0",
   "description": "MCL Browser Rendering SDK",
+  "license": "MIT",
+  "homepage": "https://www.mesocosm.im/mcl",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mesocosm-ai/metaverse-construction-language.git",
+    "directory": "browser"
+  },
+  "bugs": {
+    "url": "https://github.com/mesocosm-ai/metaverse-construction-language/issues"
+  },
+  "keywords": [
+    "mcl",
+    "renderer",
+    "agent",
+    "canvas",
+    "dom"
+  ],
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc",
     "watch": "tsc -w",
