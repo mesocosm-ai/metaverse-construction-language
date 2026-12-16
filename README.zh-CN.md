@@ -26,9 +26,28 @@ Mesocosm 针对 MCL 做了专用 harness，使用体验更好，能更快上手�
 
 [下载 Mesocosm](https://www.mesocosm.im/zh/download) · [在官网了解 MCL](https://www.mesocosm.im/zh/mcl)
 
+## 构建与使用
+
+两段录屏来自同一个 Space：一个在 [Mesocosm](https://www.mesocosm.im/zh/download)（MCL
+专用 harness）里构建并运行的围棋教学应用。它使用的结构与本仓参考宿主提供的结构完全
+一致。
+
+**构建：Agent 从需求写成可运行的应用。** Agent 读取 Space，修改 MCL 与 MCS 源码，
+编译，调用页面动作与服务方法，并检查运行时返回的诊断。录屏里它从一段简短需求出发，
+加载 MCL 编写规范，写出页面与服务源码，修掉编译问题，最后汇报验证了什么。预览渲染
+的就是它刚改过的同一个 Space，没有单独的构建或部署步骤。
+
+![Agent 在 Mesocosm 中构建 MCL Space：读取需求、加载编写规范、编写并修复页面与服务源码、跑检查并汇报验证结果，右侧预览同步渲染同一个 Space。](assets/mcl-build-loop.gif)
+
+**使用：同一个 Space 就是产品本身。** 它作为普通的围棋课程应用运行：棋盘、标签页、
+带已保存进度的课程列表、AI 对练与形势复盘，全部由 Agent 改过的那份源码渲染。
+
+![构建完成的围棋教学 Space 正在使用：棋盘、课程标签页、课程列表、AI 对练与形势复盘。](assets/mcl-use-loop.gif)
+
 ## 目录
 
 - [在 Mesocosm 中体验 MCL](#在-mesocosm-中体验-mcl)
+- [构建与使用](#构建与使用)
 - [为什么需要 MCL](#为什么需要-mcl)
 - [MCL、MCS 与 Space](#mclmcs-与-space)
 - [如何工作](#如何工作)

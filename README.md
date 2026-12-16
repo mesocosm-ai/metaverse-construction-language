@@ -29,9 +29,32 @@ reference host, and renderer yourself.
 
 [Download Mesocosm](https://www.mesocosm.im/download) · [Explore MCL](https://www.mesocosm.im/mcl)
 
+## Build it, then use it
+
+Both recordings show the same Space: a Go (weiqi) teaching application built and
+run in [Mesocosm](https://www.mesocosm.im/download), the MCL harness. It keeps the
+same structure the reference host in this repository serves.
+
+**Building: an agent writes the application.** The agent reads the Space, edits
+its MCL and MCS sources, compiles them, invokes page actions and service methods,
+and checks the diagnostics the runtime returns. In the recording it starts from a
+short product brief, loads the MCL authoring guidance, writes the page and
+service sources, repairs the compile errors, and reports what it verified. The
+preview renders the same Space it just changed, with no separate build or deploy
+step.
+
+![An agent building an MCL Space in Mesocosm: it reads a product brief, loads the authoring guidance, writes and repairs the page and service sources, runs the checks, and reports what it verified while the preview renders the same Space.](assets/mcl-build-loop.gif)
+
+**Using: the same Space is the product.** It runs as an ordinary Go course:
+board, tabs, a lesson list with saved progress, and an AI practice match with
+position review, all rendered from the sources the agent edited.
+
+![The finished Go-teaching Space in use: board, lesson tabs, a lesson list, an AI practice match, and position review.](assets/mcl-use-loop.gif)
+
 ## Contents
 
 - [Try MCL in Mesocosm](#try-mcl-in-mesocosm)
+- [Build it, then use it](#build-it-then-use-it)
 - [Why MCL](#why-mcl)
 - [What is MCL, MCS, and Space](#what-is-mcl-mcs-and-space)
 - [How it works](#how-it-works)
