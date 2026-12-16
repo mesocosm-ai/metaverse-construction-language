@@ -61,12 +61,23 @@ jobs:
           echo "browser=$(python -c "import json;print(json.load(open('browser/package.json'))['version'])")" >> "$GITHUB_OUTPUT"
 
       - name: Confirm the tag is on the default branch
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          git fetch origin main --depth=1
-          if ! git merge-base --is-ancestor "${{ steps.tag.outputs.tag }}" origin/main; then
-            echo "::error::${{ steps.tag.outputs.tag }} is not an ancestor of origin/main"
+          if ! git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+            if [ -n "$INPUT_TAG" ]; then
+              echo "::warning::tag $TAG does not exist yet; dry run continues without it"
+              exit 0
+            fi
+            echo "::error::tag $TAG does not exist"
             exit 1
           fi
+          if ! git merge-base --is-ancestor "refs/tags/$TAG" origin/main; then
+            echo "::error::$TAG is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "$TAG is an ancestor of origin/main"
 
   build:
     name: Build and verify artifacts

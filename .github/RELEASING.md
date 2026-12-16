@@ -89,17 +89,30 @@ builds, verifies, and uploads artifacts but stops before the registries.
 ## One-time repository setup
 
 These are required before the first published release and cannot be done from
-the repository tree:
+the repository tree. **None of them are configured yet** (checked: the
+repository has no environments and no Actions secrets), so a tag currently stops
+at the `publish` job instead of publishing.
 
 - **PyPI trusted publisher** — on PyPI, add a pending publisher for `mcl-sdk`
   pointing at this repository, workflow `release.yml`, environment `release`.
-- **npm scope** — confirm the `@mcl` scope is owned by the publishing account and
-  that a granular access token with publish rights is stored as `NPM_TOKEN`.
-- **`release` environment** — create it under **Settings → Environments** and
-  require a reviewer if you want a manual gate before publishing.
+- **`release` environment** — create it under **Settings → Environments**. The
+  workflow already targets it. Add **required reviewers** if you want a manual
+  gate; without it, pushing a tag starts publishing immediately (see the warning
+  below).
+- **npm scope and token** — confirm the `@mcl` scope is owned by the publishing
+  account, then store a granular access token with publish rights as the
+  `NPM_TOKEN` repository secret. Without it, the npm publish step fails and the
+  PyPI publish before it may already have succeeded — check the run before
+  re-tagging.
 - **Branch protection on `main`** — enable once the repository is public
   (GitHub returns `403` on private repositories for the free plan): require CI,
   forbid force pushes.
+
+> **Pushing a tag publishes.** A tag push is not a dry run: `verify` and `build`
+> pass, then `publish` runs against the registries. Use the manual dispatch with
+> `publish: false` to exercise the pipeline without publishing. Add required
+> reviewers to the `release` environment if you want a human confirmation step
+> between the tag and the registries.
 
 ## After a release
 
