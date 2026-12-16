@@ -30,6 +30,6 @@ Do not open a public issue. Follow [SECURITY.md](SECURITY.md).
 
 ## Supported versions
 
-The current baseline is SDK 0.6.0, browser renderer 1.3.0, and runtime contract
+The current baseline is SDK 0.7.0, browser renderer 1.3.0, and runtime contract
 2.2.0. Fixes are made against the current line. Older releases are not covered
 by the baseline support policy.

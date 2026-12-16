@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 256 256"
+     role="img"
+     aria-labelledby="mcl-mono-title mcl-mono-desc">
+  <title id="mcl-mono-title">MCL File Logo (Monochrome)</title>
+  <desc id="mcl-mono-desc">Monochrome black version of the MCL file logo with a chamfered square frame and orthogonal split viewport.</desc>
+  <g id="mark" fill="#111111">
+    <path id="frame"
+          fill-rule="evenodd"
+          d="M 40 24 L 176 24 L 232 80 L 232 216 A 16 16 0 0 1 216 232 L 40 232 A 16 16 0 0 1 24 216 L 24 40 A 16 16 0 0 1 40 24 Z M 58 52 L 164 52 L 204 92 L 204 198 A 6 6 0 0 1 198 204 L 58 204 A 6 6 0 0 1 52 198 L 52 58 A 6 6 0 0 1 58 52 Z"/>
+    <path id="viewport-header"
+          d="M 76 72 L 156 72 L 184 100 L 72 100 L 72 76 A 4 4 0 0 1 76 72 Z"/>
+    <path id="viewport-body"
+          d="M 72 120 L 184 120 L 184 180 A 4 4 0 0 1 180 184 L 76 184 A 4 4 0 0 1 72 180 Z"/>
+  </g>
+</svg>

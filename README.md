@@ -4,7 +4,7 @@
 [![CI](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml/badge.svg)](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Node.js 20 or 22](https://img.shields.io/badge/node-20%20%7C%2022-green.svg)](https://nodejs.org/)
-[![SDK 0.6.0](https://img.shields.io/badge/sdk-0.6.0-blue.svg)](https://www.mesocosm.im/docs/sdk/python)
+[![SDK 0.7.0](https://img.shields.io/badge/sdk-0.7.0-blue.svg)](https://www.mesocosm.im/docs/sdk/python)
 [![Contract 2.2.0](https://img.shields.io/badge/contract-2.2.0-informational.svg)](https://www.mesocosm.im/docs/mcl/runtime)
 
 **English | [简体中文](README.zh-CN.md)**
@@ -106,7 +106,7 @@ for syntax novelty.
 MCL is not a chatbot, a drag-and-drop low-code builder, or a prompt layer over a
 fixed template. It does not replace React or Python: a host can use either. MCL
 defines the application model and the contract between the page, the runtime,
-and the renderer. It is also not finished: SDK 0.6.0 is the current baseline,
+and the renderer. It is also not finished: SDK 0.7.0 is the current baseline,
 DOM rendering is stable, Canvas is an opt-in preview, and native rendering is a
 contract prototype.
 
@@ -311,7 +311,7 @@ Current baseline:
 
 | Component | Version | Status |
 | :--- | :--- | :--- |
-| `mcl-sdk` | 0.6.0 | Current SDK |
+| `mcl-sdk` | 0.7.0 | Current SDK |
 | `@mcl/browser-renderer` | 1.3.0 | Current renderer |
 | Runtime contract | 2.2.0 | Current contract |
 | DOM renderer | default | Stable |

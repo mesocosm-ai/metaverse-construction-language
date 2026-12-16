@@ -47,7 +47,7 @@ Markdown links.
 
 | Component | Version |
 | :--- | :--- |
-| `mcl-sdk` | 0.6.0 |
+| `mcl-sdk` | 0.7.0 |
 | `@mcl/browser-renderer` | 1.3.0 |
 | Runtime contract | 2.2.0 |
 

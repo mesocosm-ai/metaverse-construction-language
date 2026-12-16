@@ -14,7 +14,7 @@ published as `@mcl/browser-renderer`; the official documentation is at
 
 ## Install from source
 
-At the 0.6.0 baseline the package is installed from the repository.
+At the 0.7.0 baseline the package is installed from the repository.
 
 ```sh
 cd ..
@@ -28,6 +28,45 @@ python tests/run_golden_cases.py
 
 The distribution name is `mcl-sdk`; the import name is always `mcl_sdk`. The
 package has no third-party runtime dependencies.
+
+## File icons
+
+`.mcl` and `.mcs` files carry their own icons. The SDK ships the artwork and a
+small installer that registers both types with the operating system, so Finder,
+Explorer, and Linux file managers show a page icon and a service icon instead of
+a generic document:
+
+```sh
+mcl-file-icons install    # idempotent; safe to run on every launch
+mcl-file-icons status     # is it installed, and where?
+mcl-file-icons uninstall  # remove every registration this SDK made
+```
+
+`python -m mcl_sdk.file_icons` is equivalent, and every subcommand accepts
+`--json`. The same calls exist in Python:
+
+```python
+from mcl_sdk.file_icons import icon_path, install, status, svg_path
+
+icon_path("mcl", "png", 256)   # shipped raster, 16 … 1024 px
+icon_path("mcs", "icns")       # macOS document icon
+svg_path("mcl", "mono")        # color | mono | reverse
+install(dry_run=True)          # report what would change
+```
+
+| Platform | What is installed |
+| :--- | :--- |
+| macOS | A minimal helper bundle in `~/Library/Application Support/mcl-sdk/File Icons/` that exports `im.mesocosm.mcl` and `im.mesocosm.mcs` with their `.icns` icons, registered with LaunchServices |
+| Windows | Per-user ProgIDs and `DefaultIcon` values under `HKCU\Software\Classes`, plus the `.ico` files in `%LOCALAPPDATA%\mcl-sdk\File Icons\` |
+| Linux | A `shared-mime-info` package in `~/.local/share/mime/packages/` and hicolor theme icons in `~/.local/share/icons/hicolor/` |
+
+Installing only teaches the system which icon belongs to each type: the default
+editor keeps opening the file. If Finder keeps a stale icon, relaunch it; the
+installer reports the exact command it ran so the reason is never a guess.
+
+Both types share one identity everywhere, so a file keeps the same icon no
+matter which product registered it first: UTI `im.mesocosm.mcl` /
+`im.mesocosm.mcs`, MIME `text/x-mcl` / `text/x-mcs`.
 
 ## Reference host
 

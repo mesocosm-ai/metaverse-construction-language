@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 32 32"
+     width="32"
+     height="32"
+     role="img"
+     aria-labelledby="mcs-favicon-title mcs-favicon-desc">
+  <title id="mcs-favicon-title">MCS File Favicon</title>
+  <desc id="mcs-favicon-desc">Pixel-aligned 32x32 and 16x16 simplified MCS file icon with chamfered square frame and split diamond core.</desc>
+  <g id="mark">
+    <path id="frame"
+          fill="#DC5324"
+          fill-rule="evenodd"
+          d="M 4 2 L 23 2 L 30 9 L 30 28 A 2 2 0 0 1 28 30 L 4 30 A 2 2 0 0 1 2 28 L 2 4 A 2 2 0 0 1 4 2 Z M 7 6 L 21 6 L 26 11 L 26 25 A 1 1 0 0 1 25 26 L 7 26 A 1 1 0 0 1 6 25 L 6 7 A 1 1 0 0 1 7 6 Z"/>
+    <path id="core-upper"
+          fill="#D97706"
+          d="M 13 11 L 16 8 L 24 16 L 21 19 Z"/>
+    <path id="core-lower"
+          fill="#DC5324"
+          d="M 11 13 L 19 21 L 16 24 L 8 16 Z"/>
+  </g>
+</svg>

@@ -4,7 +4,7 @@
 [![CI](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml/badge.svg)](https://github.com/mesocosm-ai/metaverse-construction-language/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Node.js 20 or 22](https://img.shields.io/badge/node-20%20%7C%2022-green.svg)](https://nodejs.org/)
-[![SDK 0.6.0](https://img.shields.io/badge/sdk-0.6.0-blue.svg)](https://www.mesocosm.im/zh/docs/sdk/python)
+[![SDK 0.7.0](https://img.shields.io/badge/sdk-0.7.0-blue.svg)](https://www.mesocosm.im/zh/docs/sdk/python)
 [![Contract 2.2.0](https://img.shields.io/badge/contract-2.2.0-informational.svg)](https://www.mesocosm.im/zh/docs/mcl/runtime)
 
 **[English](README.md) | 简体中文**
@@ -88,7 +88,7 @@ Agent 需要理解的关于应用的东西，写在运行它的代码里。这�
 
 MCL 不是聊天框、拖拽式低代码搭建器，也不是套在固定模板外的提示词层。它不替代
 React 或 Python，宿主可以继续使用它们。MCL 定义的是应用模型，以及页面、运行时和
-渲染器之间的契约。它还不成熟：SDK 0.6.0 是当前基线，DOM 渲染是 Stable，Canvas 是
+渲染器之间的契约。它还不成熟：SDK 0.7.0 是当前基线，DOM 渲染是 Stable，Canvas 是
 显式开启的 Preview，Native 渲染是契约 Prototype。
 
 ## MCL、MCS 与 Space
@@ -277,7 +277,7 @@ npm run build
 
 | 组件 | 版本 | 状态 |
 | :--- | :--- | :--- |
-| `mcl-sdk` | 0.6.0 | 当前 SDK |
+| `mcl-sdk` | 0.7.0 | 当前 SDK |
 | `@mcl/browser-renderer` | 1.3.0 | 当前渲染包 |
 | 运行时契约 | 2.2.0 | 当前契约 |
 | DOM 渲染器 | 默认 | Stable |

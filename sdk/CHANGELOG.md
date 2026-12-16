@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.7.0 — 2026-12-16
+
+`.mcl` / `.mcs` 文件图标：SDK 附带规范图形与三平台安装器。装了 SDK 的机器上，
+两类源码在 Finder、Explorer 和 Linux 文件管理器中显示自己的图标，不再回落成
+通用文稿图标。运行时契约仍为 2.2.0，Space 源码零改动。
+
+### Added
+
+- **`mcl_sdk.file_icons`**：`FILE_KINDS`、`FileKind`、`asset_root()`、
+  `icon_path()`、`svg_path()`、`install()`、`status()`、`uninstall()`。
+  两个类型共用一套身份：UTI `im.mesocosm.mcl` / `im.mesocosm.mcs`，MIME
+  `text/x-mcl` / `text/x-mcs`。
+- **`mcl-file-icons` 命令**（等价于 `python -m mcl_sdk.file_icons`）：
+  `install [--dry-run]`、`uninstall`、`status`、`assets`，全部支持 `--json`。
+- **图形资产**：8 个 SVG（color / mono / reverse，另含 32px 像素对齐版）、
+  16–1024 PNG、macOS ICNS（16/32/64/128/256/512/1024 完整阶梯）、
+  Windows ICO（16–256）。
+- **macOS**：在 `~/Library/Application Support/mcl-sdk/File Icons/` 写入最小
+  helper bundle，导出两个 UTI 并注册到 LaunchServices。文档类型用 `Viewer`
+  + `Alternate`，只提供图标，不夺取默认打开方式。
+- **Windows**：在 `HKCU\Software\Classes` 下按用户写 ProgID 与
+  `DefaultIcon`；扩展名的 `OpenWithProgids` 只加入打开方式列表。
+- **Linux**：`shared-mime-info` 包 + hicolor 主题（16–512 与 scalable），
+  随后刷新 `update-mime-database` / `gtk-update-icon-cache`。
+- **`scripts/build_file_icons.py`**：从 SVG 重新生成全部位图资产；`--check`
+  校验尺寸与容器结构。
+- **`sdk/tests/test_file_icons.py`**：29 项，覆盖资产结构、三平台安装器、
+  幂等性、卸载回退与 CLI。
+
+### Changed
+
+- SDK 版本 0.6.0 → 0.7.0；`pyproject.toml` 增加 `mcl-file-icons` 脚本入口与
+  `file_icons/assets/**/*` 包数据。
+
+### Compatibility
+
+- 安装器只写当前用户主目录（Application Support / `HKCU` / `~/.local/share`），
+  幂等，可 `uninstall` 完整回退；不需要管理员权限，不修改系统级注册表或主题。
+- 图标注册不改变默认打开程序；未安装 SDK 的机器不受影响。
+
 ## 0.6.0 — 2026-12-09
 
 T3 原生渲染：渲染器无关契约、Canvas 窄原型、Native surface 契约与

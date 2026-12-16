@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcl-sdk"
-version = "0.6.0"
+version = "0.7.0"
 description = "Metaverse Construction Language (MCL/MCS) core Python SDK and reference host"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,6 +29,7 @@ Changelog = "https://github.com/mesocosm-ai/metaverse-construction-language/blob
 
 [project.scripts]
 mcl-space-host = "mcl_sdk.server.__main__:main"
+mcl-file-icons = "mcl_sdk.file_icons.cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -43,6 +44,7 @@ mcl_sdk = [
     "golden_cases/**/*.mcl",
     "golden_cases/**/*.mcs",
     "golden_cases/**/*.json",
+    "file_icons/assets/**/*",
 ]
 
 [tool.pytest.ini_options]

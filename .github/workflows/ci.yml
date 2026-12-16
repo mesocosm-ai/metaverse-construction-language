@@ -39,6 +39,8 @@ jobs:
         run: |
           python scripts/generate-component-contract.py --check
           python scripts/generate-renderer-capability.py --check
+      - name: Check the shipped file-icon assets
+        run: python scripts/build_file_icons.py --check
       - name: Verify examples
         run: python scripts/verify_examples.py
 
