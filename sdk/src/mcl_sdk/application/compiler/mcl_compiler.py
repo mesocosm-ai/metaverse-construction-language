@@ -2,6 +2,7 @@ import html
 import json
 import re
 import uuid
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from ...domain.contract.events import normalize_event_binding
@@ -140,6 +141,124 @@ def _strip_pseudo_suffix(value: str) -> str:
     return text
 
 
+@dataclass(frozen=True)
+class CompiledSelector:
+    """One style selector compiled against a page namespace.
+
+    ``compiled`` is the CSS selector scoped to the page (``.ns .card:hover``),
+    ``priority`` is the cascade bucket (DEFAULT / COMPONENT / CLASS / ID),
+    ``kind`` tells which component index the rule targets, and ``value`` is the
+    bare component name / class / id.
+    """
+
+    compiled: str
+    priority: str
+    kind: ChartSelectorKind
+    value: str
+
+
+def split_selector_pseudo(selector: str) -> Tuple[str, str]:
+    """Split one selector into its identity part and its pseudo suffix.
+
+    Component selectors (``[card]``) and JSON selectors (``{"class":"card"}``)
+    keep their delimiter in the identity; anything after it must be a pseudo
+    suffix (``:hover``).  A malformed tail yields ``("", "")``.
+    """
+    if not selector:
+        return "", ""
+    if selector.startswith("["):
+        closing_index = selector.find("]")
+        if closing_index == -1:
+            return "", ""
+        base_selector = selector[: closing_index + 1].strip()
+        pseudo_suffix = selector[closing_index + 1 :].strip()
+        if pseudo_suffix and not pseudo_suffix.startswith(":"):
+            return "", ""
+        return base_selector, pseudo_suffix
+    if selector.startswith("{"):
+        closing_index = selector.rfind("}")
+        if closing_index == -1:
+            return "", ""
+        base_selector = selector[: closing_index + 1].strip()
+        pseudo_suffix = selector[closing_index + 1 :].strip()
+        if pseudo_suffix and not pseudo_suffix.startswith(":"):
+            return "", ""
+        return base_selector, pseudo_suffix
+    if ":" not in selector:
+        return selector, ""
+    base_selector, pseudo_suffix = selector.split(":", 1)
+    if not base_selector.strip():
+        return "", ""
+    return base_selector.strip(), f":{pseudo_suffix.strip()}"
+
+
+def compile_selector(selector: str, page_namespace: str) -> Optional[CompiledSelector]:
+    """Compile one style selector against ``page_namespace``.
+
+    This is the single selector authority shared by the page compiler and the
+    inspection layer: a selector accepted here is accepted at compile time, and
+    a rejected one (``None``) maps onto ``MCL-STYLE-001``.
+    """
+    text = (selector or "").strip()
+    ns = f".{page_namespace}"
+    base_selector, pseudo_suffix = split_selector_pseudo(text)
+    if not base_selector:
+        return None
+    if base_selector.startswith("[") and base_selector.endswith("]"):
+        name = base_selector[1:-1].strip()
+        if not name:
+            return None
+        return CompiledSelector(
+            compiled=f"{ns} [data-mcl-component=\"{name}\"]{pseudo_suffix}",
+            priority="COMPONENT",
+            kind=ChartSelectorKind.COMPONENT,
+            value=name,
+        )
+    if base_selector.startswith("{"):
+        try:
+            data = json.loads(base_selector)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if "id" in data:
+            return CompiledSelector(
+                compiled=f"{ns} #{data['id']}{pseudo_suffix}",
+                priority="ID",
+                kind=ChartSelectorKind.ID,
+                value=str(data["id"]),
+            )
+        if "class" in data:
+            return CompiledSelector(
+                compiled=f"{ns} .{data['class']}{pseudo_suffix}",
+                priority="CLASS",
+                kind=ChartSelectorKind.CLASS,
+                value=str(data["class"]),
+            )
+    if base_selector.startswith("#"):
+        return CompiledSelector(
+            compiled=f"{ns} {base_selector}{pseudo_suffix}",
+            priority="ID",
+            kind=ChartSelectorKind.ID,
+            value=base_selector[1:],
+        )
+    if base_selector.startswith("."):
+        return CompiledSelector(
+            compiled=f"{ns} {base_selector}{pseudo_suffix}",
+            priority="CLASS",
+            kind=ChartSelectorKind.CLASS,
+            value=base_selector[1:],
+        )
+    if re.match(r"^[a-zA-Z_][\w-]*$", base_selector):
+        return CompiledSelector(
+            compiled=f"{ns} [data-mcl-component=\"{base_selector}\"]{pseudo_suffix}",
+            priority="COMPONENT",
+            kind=ChartSelectorKind.COMPONENT,
+            value=base_selector,
+        )
+    return None
+
+
 class ViewCompiler:
     def __init__(self, state_lookup: Optional[Dict[str, Any]] = None) -> None:
         self.state_lookup = state_lookup or {}
@@ -240,6 +359,7 @@ class ViewCompiler:
                     self._make_diag(
                         "MCL-LAYOUT-001",
                         f"layout 中无法识别的键: {', '.join(str(item) for item in unknown_layout)}",
+                        DiagnosticSeverity.WARNING,
                         node.source_range,
                     )
                 )
@@ -624,6 +744,9 @@ class ViewCompiler:
                 "component_name": node.properties.get("componentName"),
                 "mutex_policy": "component",
                 "supported": dom_event in metadata.get("supported_events", []),
+                "source_range": (
+                    node.source_range.model_dump() if node.source_range else None
+                ),
             }
             event_defs.append(event_def)
             self.event_table.append(event_def)
@@ -917,42 +1040,10 @@ class StyleCompiler:
         self,
         selector: str,
     ) -> Tuple[str, str, ChartSelectorKind, str]:
-        selector = selector.strip()
-        ns = f".{self.page_namespace}"
-        base_selector, pseudo_suffix = self._split_selector_pseudo(selector)
-        if not base_selector:
+        resolved = compile_selector(selector, self.page_namespace)
+        if resolved is None:
             return "", "", ChartSelectorKind.COMPONENT, ""
-        if base_selector.startswith("[") and base_selector.endswith("]"):
-            name = base_selector[1:-1].strip()
-            if not name:
-                return "", "", ChartSelectorKind.COMPONENT, ""
-            return (
-                f"{ns} [data-mcl-component=\"{name}\"]{pseudo_suffix}",
-                "COMPONENT",
-                ChartSelectorKind.COMPONENT,
-                name,
-            )
-        if base_selector.startswith("{"):
-            try:
-                data = json.loads(base_selector)
-            except json.JSONDecodeError:
-                return "", "", ChartSelectorKind.COMPONENT, ""
-            if "id" in data:
-                return f"{ns} #{data['id']}{pseudo_suffix}", "ID", ChartSelectorKind.ID, str(data["id"])
-            if "class" in data:
-                return f"{ns} .{data['class']}{pseudo_suffix}", "CLASS", ChartSelectorKind.CLASS, str(data["class"])
-        if base_selector.startswith("#"):
-            return f"{ns} {base_selector}{pseudo_suffix}", "ID", ChartSelectorKind.ID, base_selector[1:]
-        if base_selector.startswith("."):
-            return f"{ns} {base_selector}{pseudo_suffix}", "CLASS", ChartSelectorKind.CLASS, base_selector[1:]
-        if re.match(r"^[a-zA-Z_][\w-]*$", base_selector):
-            return (
-                f"{ns} [data-mcl-component=\"{base_selector}\"]{pseudo_suffix}",
-                "COMPONENT",
-                ChartSelectorKind.COMPONENT,
-                base_selector,
-            )
-        return "", "", ChartSelectorKind.COMPONENT, ""
+        return resolved.compiled, resolved.priority, resolved.kind, resolved.value
 
     def _priority_rank(self, priority: str) -> int:
         return {
@@ -962,32 +1053,7 @@ class StyleCompiler:
         }.get(priority, 0)
 
     def _split_selector_pseudo(self, selector: str) -> Tuple[str, str]:
-        if not selector:
-            return "", ""
-        if selector.startswith("["):
-            closing_index = selector.find("]")
-            if closing_index == -1:
-                return "", ""
-            base_selector = selector[: closing_index + 1].strip()
-            pseudo_suffix = selector[closing_index + 1 :].strip()
-            if pseudo_suffix and not pseudo_suffix.startswith(":"):
-                return "", ""
-            return base_selector, pseudo_suffix
-        if selector.startswith("{"):
-            closing_index = selector.rfind("}")
-            if closing_index == -1:
-                return "", ""
-            base_selector = selector[: closing_index + 1].strip()
-            pseudo_suffix = selector[closing_index + 1 :].strip()
-            if pseudo_suffix and not pseudo_suffix.startswith(":"):
-                return "", ""
-            return base_selector, pseudo_suffix
-        if ":" not in selector:
-            return selector, ""
-        base_selector, pseudo_suffix = selector.split(":", 1)
-        if not base_selector.strip():
-            return "", ""
-        return base_selector.strip(), f":{pseudo_suffix.strip()}"
+        return split_selector_pseudo(selector)
 
     def _to_css_rule(self, selector: str, props: Dict[str, Any]) -> str:
         body = "\n".join(f"  {key}: {value};" for key, value in props.items())
@@ -1211,6 +1277,18 @@ class RuntimeCompiler:
             target_method = self._extract_event_target_method_name(event["method_name"])
             if target_method in method_table:
                 continue
+            raw_range = event.get("source_range")
+            source_range = (
+                SourceRange(**raw_range)
+                if isinstance(raw_range, dict)
+                else None
+            )
+            if source_range is None:
+                source_range = (
+                    script_node.source_range
+                    if script_node and script_node.source_range
+                    else SourceRange(start_line=1, start_col=0, end_line=1, end_col=0)
+                )
             self.diagnostics.append(
                 DiagnosticItem(
                     diagnostic_id=uuid.uuid4().hex,
@@ -1218,11 +1296,7 @@ class RuntimeCompiler:
                     severity=DiagnosticSeverity.ERROR,
                     message=f"事件绑定方法不存在: {event['method_name']}",
                     stage=DiagnosticStage.COMPILATION,
-                    source_range=(
-                        script_node.source_range
-                        if script_node and script_node.source_range
-                        else SourceRange(start_line=1, start_col=0, end_line=1, end_col=0)
-                    ),
+                    source_range=source_range,
                 )
             )
 

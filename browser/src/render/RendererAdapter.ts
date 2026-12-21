@@ -75,6 +75,12 @@ export class DOMRendererAdapter implements RendererAdapter {
   private pendingChartRenders = new Map<HTMLElement, number[]>();
   // 记录就地更新时为元素注册的事件监听器，供增量更新时先移除再重挂，避免重复触发
   private registeredListeners = new Map<HTMLElement, Map<string, EventListener>>();
+  // Last props written per element. Used to write only the difference instead
+  // of clearing and rewriting every attribute, style and listener each patch.
+  private appliedProps = new WeakMap<HTMLElement, Record<string, any>>();
+  private appliedAttributeKeys = new WeakMap<HTMLElement, Set<string>>();
+  private appliedStyles = new WeakMap<HTMLElement, Record<string, any>>();
+  private appliedStyleKeys = new WeakMap<HTMLElement, Set<string>>();
   // 实例键 -> 元素索引：增量补丁定位目标时避免每次 querySelector 全树扫描
   private instanceIndex = new Map<string, HTMLElement>();
   // 挂载时子树会先渲染到尚未连接的父节点；行为层必须等整棵树接上 DOM 后再初始化焦点/监听。
@@ -348,12 +354,15 @@ export class DOMRendererAdapter implements RendererAdapter {
       throw new Error(`[DOMRendererAdapter] update-props target not found: ${patch.targetComponentInstanceKey}`);
     }
     const payload = patch.payload ?? {};
-    this.clearAppliedDomProps(el);
     if (payload.props) {
+      // `applyDomProps` writes only the differences against the props it last
+      // applied, so the previous blanket `clearAppliedDomProps` (which removed
+      // every attribute and detached every listener before rewriting the same
+      // values) is no longer needed here.
       this.applyDomProps(el, payload.props);
     }
     if (payload.styles) {
-      Object.assign(el.style, payload.styles);
+      this.applyDomStyles(el, payload.styles);
     }
     if (payload.dangerouslySetInnerHTML !== undefined && el.innerHTML !== payload.dangerouslySetInnerHTML) {
       el.innerHTML = payload.dangerouslySetInnerHTML;
@@ -397,17 +406,6 @@ export class DOMRendererAdapter implements RendererAdapter {
     if (childNode.nodeValue !== nextText) {
       childNode.nodeValue = nextText;
     }
-  }
-
-  private clearAppliedDomProps(el: HTMLElement): void {
-    const preserved = new Set(["data-mcl-instance-key", "data-mcl-component", "data-mcl-chart", "data-mcl-user-styled"]);
-    for (const attr of Array.from(el.attributes)) {
-      if (!preserved.has(attr.name)) {
-        el.removeAttribute(attr.name);
-      }
-    }
-    el.style.cssText = "";
-    this.removeRegisteredListeners(el);
   }
 
   private findElementByInstanceKey(instanceKey: string): HTMLElement | null {
@@ -502,7 +500,7 @@ export class DOMRendererAdapter implements RendererAdapter {
 
     // Apply styles
     if (node.styles) {
-      Object.assign(el.style, node.styles);
+      this.applyDomStyles(el, node.styles);
     }
 
     // Apply props/attributes
@@ -561,6 +559,16 @@ export class DOMRendererAdapter implements RendererAdapter {
     return (action as any).__mclNearestWrapper;
   }
 
+  /**
+   * Write the props of one element, touching only what actually changed.
+   *
+   * Every props patch used to start with `clearAppliedDomProps`, which removed
+   * every attribute, reset `style.cssText` and detached all listeners before
+   * rewriting the same values. A single button state change produced ~20
+   * attribute mutations. The applied props are now remembered per element, so a
+   * patch only writes the difference; listeners are kept when their handler
+   * identity is unchanged.
+   */
   private applyDomProps(el: HTMLElement, props: Record<string, any>): void {
     if (!props) return;
     const normalizedProps = this.normalizeDomProps(props);
@@ -571,22 +579,32 @@ export class DOMRendererAdapter implements RendererAdapter {
     const isInput = tagName === "input";
     const isTextarea = tagName === "textarea";
     const isSelect = tagName === "select";
+    const previous = this.appliedProps.get(el) ?? {};
+    const next: Record<string, any> = {};
     for (const [key, value] of Object.entries(normalizedProps)) {
       if (value === undefined || key.startsWith("__")) {
         continue;
       }
+      next[key] = value;
       if (key.startsWith("on") && typeof value === "function") {
         const eventType = key.slice(2).toLowerCase();
         const listener = this.resolveEventListener(value as EventListener);
+        if (previous[key] === listener) {
+          continue;
+        }
         el.addEventListener(eventType, listener);
         this.registerListener(el, eventType, listener);
       } else if (key === "value" && (isInput || isTextarea)) {
-        (el as HTMLInputElement | HTMLTextAreaElement).value = String(value ?? "");
-        el.setAttribute(key, String(value)); // Also set attribute so it shows in DOM inspector
+        const nextValue = String(value ?? "");
+        const input = el as HTMLInputElement | HTMLTextAreaElement;
+        // Keep rewriting the live value so an external state change wins, but
+        // skip the attribute write when it already matches.
+        input.value = nextValue;
+        this.setDomAttribute(el, key, nextValue);
       } else if (key === "value" && isSelect) {
         // 增量更新场景:option 子节点已挂载,直接写 el.value 生效选中态;首屏初始选中走 <option selected>。
         (el as HTMLSelectElement).value = String(value ?? "");
-        el.setAttribute(key, String(value));
+        this.setDomAttribute(el, key, String(value));
       } else if (key === "checked" && isInput) {
         (el as HTMLInputElement).checked = Boolean(value);
       } else if (typeof value === "boolean" && BOOLEAN_DOM_ATTRIBUTES.has(key)) {
@@ -597,14 +615,83 @@ export class DOMRendererAdapter implements RendererAdapter {
           // Ignore non-writable DOM properties and keep attribute state in sync.
         }
         if (value) {
-          el.setAttribute(key, "");
-        } else {
+          if (!el.hasAttribute(key)) {
+            el.setAttribute(key, "");
+          }
+        } else if (el.hasAttribute(key)) {
           el.removeAttribute(key);
         }
       } else {
-        el.setAttribute(key, String(value));
+        const nextValue = String(value);
+        if (previous[key] === undefined || String(previous[key]) !== nextValue) {
+          el.setAttribute(key, nextValue);
+        }
       }
     }
+    // Attributes that disappeared from the props bag must be removed, otherwise
+    // a conditional attribute would linger after it is no longer set.
+    for (const key of this.appliedAttributeKeys.get(el) ?? []) {
+      if (key in next) {
+        continue;
+      }
+      if (key.startsWith("on")) {
+        const eventType = key.slice(2).toLowerCase();
+        const previousListener = previous[key];
+        if (typeof previousListener === "function") {
+          el.removeEventListener(eventType, this.resolveEventListener(previousListener as EventListener));
+          this.forgetListener(el, eventType);
+        }
+        continue;
+      }
+      el.removeAttribute(key);
+    }
+    this.appliedProps.set(el, next);
+    this.appliedAttributeKeys.set(el, new Set(Object.keys(next)));
+  }
+
+  private forgetListener(el: HTMLElement, eventType: string): void {
+    const typeMap = this.registeredListeners.get(el);
+    if (!typeMap) return;
+    typeMap.delete(eventType);
+    if (typeMap.size === 0) {
+      this.registeredListeners.delete(el);
+    }
+  }
+
+  private setDomAttribute(el: HTMLElement, key: string, value: string): void {
+    if (el.getAttribute(key) !== value) {
+      el.setAttribute(key, value);
+    }
+  }
+
+  /**
+   * Apply an inline style bag, writing only declarations that changed and
+   * removing the ones that disappeared.
+   *
+   * Resetting `style.cssText` on every patch rewrote the whole declaration
+   * block — a `style` attribute mutation even when nothing visual changed — so
+   * the applied bag is diffed against the previous one instead.
+   */
+  private applyDomStyles(el: HTMLElement, styles: Record<string, any>): void {
+    if (!styles) return;
+    const previous = this.appliedStyles.get(el) ?? {};
+    const previousApplied = this.appliedStyleKeys.get(el);
+    const hasPrevious = previousApplied !== undefined;
+    for (const [key, value] of Object.entries(styles)) {
+      const nextValue = value === undefined || value === null ? "" : String(value);
+      if (!hasPrevious || String(previous[key] ?? "") !== nextValue) {
+        (el.style as any)[key] = nextValue;
+      }
+    }
+    if (previousApplied) {
+      for (const key of previousApplied) {
+        if (!(key in styles)) {
+          (el.style as any)[key] = "";
+        }
+      }
+    }
+    this.appliedStyles.set(el, { ...styles });
+    this.appliedStyleKeys.set(el, new Set(Object.keys(styles)));
   }
 
   private renderChart(el: HTMLElement, chartSpec: any): void {

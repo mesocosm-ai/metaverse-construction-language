@@ -78,6 +78,16 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
   private latestRenderPatchList: RenderPatch[] = [];
   private componentContextMap: Record<string, RuntimeComponentHandle> = {};
   private currentViewExport: StableViewSnapshot | undefined;
+  // The Agent-facing view export (component context map + sanitized view tree)
+  // is a pure function of the rendered virtual tree. Building it walks the
+  // whole tree and sanitizes every props bag, which made it 41% of a large
+  // update even though most renders never read it. Renders now only mark it
+  // dirty; readers build it on demand and the result is cached per revision.
+  private viewExportDirty = true;
+  private viewExportRevision = -1;
+  private viewExportMutationVersion = -1;
+  private viewExportTree: any = null;
+  private prunedInstanceKeys: string | null = null;
   private instanceComponentMap: Record<string, { componentName: string; renderRole?: string; componentId?: string }> = {};
   private componentLockMap = new Map<string, string>();
   // Runtime responses contain a complete page-state snapshot. If two actions
@@ -224,6 +234,11 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.currentVirtualTree = null;
     this.componentContextMap = {};
     this.currentViewExport = undefined;
+    this.viewExportDirty = true;
+    this.viewExportRevision = -1;
+    this.viewExportMutationVersion = -1;
+    this.viewExportTree = null;
+    this.prunedInstanceKeys = null;
     this.instanceComponentMap = {};
     this.componentLockMap.clear();
     this.viewStateStore.initialize(this.config.contractVersion, input.initialStateData ?? {});
@@ -255,6 +270,9 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       );
       this.applyDataPhaseAttributes();
       this.renderNow();
+      // If the placeholder pass produced nothing, the live tree is already on
+      // screen; skip the second render that ending the phase would trigger.
+      this.settleDataPhaseIfRenderedLive();
       this.notifyFirstRender();
     }
 
@@ -300,6 +318,9 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.latestRenderPatchList = result.renderPatchList;
     this.refreshDerivedRuntimeView((result as any).virtualTree);
     this.captureSuccessfulSnapshot();
+    // Same shortcut as loadSource: a placeholder pass that emitted nothing has
+    // already painted the live tree, so the phase can end without re-rendering.
+    this.settleDataPhaseIfRenderedLive();
     this.notifyFirstRender();
   }
 
@@ -351,6 +372,29 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     if (render) {
       this.requestRender();
     }
+  }
+
+  /**
+   * End the data phase without rendering when the placeholder pass produced no
+   * placeholders at all.
+   *
+   * Turning skeleton mode off changes the render signature, so ending the phase
+   * always forced a full second render — even for pages whose data arrived with
+   * the source and whose first paint already was the live tree. When the
+   * placeholder pass emitted zero nodes the live tree is already on screen, so
+   * the second render can only reproduce it.
+   */
+  private settleDataPhaseIfRenderedLive(): void {
+    if (this.dataPhase !== "loading") {
+      return;
+    }
+    if (this.renderKernel.getLastSkeletonNodeCount() > 0) {
+      return;
+    }
+    this.clearSkeletonTimeout();
+    this.dataPhase = "ready";
+    this.renderKernel.setSkeletonMode(false);
+    this.applyDataPhaseAttributes();
   }
 
   private clearSkeletonTimeout(): void {
@@ -988,8 +1032,8 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       irTree: this.currentIrTree,
       pollRuntimeMap: this.pollManager.getStateMap(),
       lastSuccessfulSnapshot: this.fallbackManager.getFallbackSnapshot(),
-      componentContextMap: this.buildComponentContextMap(),
-      viewExport: this.currentViewExport,
+      componentContextMap: this.componentContextMap,
+      viewExport: this.ensureViewExport(),
       renderHostSnapshot: this.getHostSnapshot(),
     };
   }
@@ -1010,7 +1054,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       // export) on every sample: this loop runs every 50ms while an Agent turn
       // waits for the view to settle, and it used to deep-clone the page state
       // and JSON.stringify the whole view tree each time.
-      latest = this.currentViewExport;
+      latest = this.ensureViewExport();
       const busy =
         this.componentLockMap.size > 0 ||
         this.pollManager.hasInFlightRequest() ||
@@ -1035,7 +1079,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       await new Promise<void>((resolve) => setTimeout(resolve, sampleMs));
     }
 
-    latest = this.currentViewExport ?? {
+    latest = this.ensureViewExport() ?? {
       status: "Error",
       snapshot_id: this.viewStateStore.getSnapshotId(),
       stripped_fields: ["class"],
@@ -1089,6 +1133,7 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
   }
 
   public getViewComponent(componentId: string): RuntimeComponentHandle | null {
+    this.buildComponentContextMap();
     return this.componentContextMap[componentId] ?? null;
   }
 
@@ -1123,6 +1168,11 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.currentVirtualTree = null;
     this.componentContextMap = {};
     this.currentViewExport = undefined;
+    this.viewExportDirty = true;
+    this.viewExportRevision = -1;
+    this.viewExportMutationVersion = -1;
+    this.viewExportTree = null;
+    this.prunedInstanceKeys = null;
     this.instanceComponentMap = {};
     this.componentLockMap.clear();
     this.renderHostSnapshot = null;
@@ -1272,6 +1322,10 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
   }
 
   private shouldLockComponentAction(componentInstanceKey: string): boolean {
+    // The instance map is filled by the (now lazy) view export build. An action
+    // needs it before it can decide whether the button is already running, so
+    // build on demand; the export is then cached for the rest of the action.
+    this.buildComponentContextMap();
     const component = this.instanceComponentMap[componentInstanceKey];
     return (component?.renderRole ?? component?.componentName) === "button";
   }
@@ -1311,9 +1365,31 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
     this.requestRender(false);
   }
 
+  /**
+   * Build the Agent-facing component context map and view export.
+   *
+   * Expensive (a full tree walk plus per-node props sanitizing), so it is only
+   * built when a reader asks for it and the cached result is reused until the
+   * rendered tree or the page state actually changes.
+   */
   private buildComponentContextMap(): Record<string, RuntimeComponentHandle> {
-    if (!this.currentVirtualTree) {
+    const mutationVersion = this.viewStateStore.getMutationVersion();
+    const isCurrent =
+      !this.viewExportDirty &&
+      this.viewExportRevision === this.renderRevision &&
+      this.viewExportMutationVersion === mutationVersion;
+    if (isCurrent && this.currentViewExport) {
+      return this.componentContextMap;
+    }
+    this.viewExportDirty = false;
+    this.viewExportRevision = this.renderRevision;
+    this.viewExportMutationVersion = mutationVersion;
+    const virtualTree = this.currentVirtualTree;
+    if (!virtualTree) {
       this.componentContextMap = {};
+      this.instanceComponentMap = {};
+      this.viewExportTree = null;
+      this.prunedInstanceKeys = null;
       this.currentViewExport = {
         status: this.fallbackManager.getCurrentState() === "Error" ? "Error" : "Partial",
         snapshot_id: this.viewStateStore.getSnapshotId(),
@@ -1323,32 +1399,58 @@ export class BrowserRenderSDK implements BrowserRenderHandle {
       };
       return this.componentContextMap;
     }
-    const nextMap: Record<string, RuntimeComponentHandle> = {};
-    const nextInstanceMap: Record<string, { componentName: string; renderRole?: string; componentId?: string }> = {};
-    const viewTree = this.buildViewExportNode(this.currentVirtualTree, nextMap, nextInstanceMap);
-    // Conditional inputs are unmounted in preview/detail modes. Drop their
-    // transient DOM state so the next mount is initialized from the latest
-    // server-backed value instead of stale content from a previously edited note.
-    this.viewStateStore.pruneComponentState(Object.keys(nextInstanceMap));
-    this.componentContextMap = nextMap;
-    this.instanceComponentMap = nextInstanceMap;
+    // A fresh tree reference means every node is new, so the whole export must
+    // be rebuilt; an unchanged tree only needs its snapshot id refreshed.
+    if (this.viewExportTree !== virtualTree) {
+      const nextMap: Record<string, RuntimeComponentHandle> = {};
+      const nextInstanceMap: Record<string, { componentName: string; renderRole?: string; componentId?: string }> = {};
+      this.viewExportTree = virtualTree;
+      const viewTree = mclPerf.measure(
+        "view.export",
+        () => this.buildViewExportNode(virtualTree, nextMap, nextInstanceMap),
+      );
+      // Conditional inputs are unmounted in preview/detail modes. Drop their
+      // transient DOM state so the next mount is initialized from the latest
+      // server-backed value instead of stale content from a previously edited note.
+      const instanceKeys = Object.keys(nextInstanceMap);
+      const pruneSignature = instanceKeys.length > 0 ? instanceKeys.join("|") : "";
+      if (this.prunedInstanceKeys !== pruneSignature) {
+        this.prunedInstanceKeys = pruneSignature;
+        this.viewStateStore.pruneComponentState(instanceKeys);
+      }
+      this.componentContextMap = nextMap;
+      this.instanceComponentMap = nextInstanceMap;
+      this.currentViewExport = {
+        status: this.fallbackManager.getCurrentState() === "Error"
+          ? "Error"
+          : this.fallbackManager.getCurrentState() === "Partial"
+            ? "Partial"
+            : "Ideal",
+        snapshot_id: this.viewStateStore.getSnapshotId(),
+        stripped_fields: ["class"],
+        view_tree: viewTree,
+        component_context_map: nextMap,
+      };
+      return this.componentContextMap;
+    }
+    // Same tree: the sanitized export is reusable, only the snapshot id moves.
     this.currentViewExport = {
-      status: this.fallbackManager.getCurrentState() === "Error"
-        ? "Error"
-        : this.fallbackManager.getCurrentState() === "Partial"
-          ? "Partial"
-          : "Ideal",
+      ...(this.currentViewExport as StableViewSnapshot),
       snapshot_id: this.viewStateStore.getSnapshotId(),
-      stripped_fields: ["class"],
-      view_tree: viewTree,
-      component_context_map: nextMap,
     };
     return this.componentContextMap;
   }
 
   private refreshDerivedRuntimeView(virtualTree: any): void {
     this.currentVirtualTree = virtualTree;
+    // Mark the export stale instead of building it: most renders never read it.
+    this.viewExportDirty = true;
+  }
+
+  /** Build the export if a reader needs it and return the current snapshot. */
+  private ensureViewExport(): StableViewSnapshot | undefined {
     this.buildComponentContextMap();
+    return this.currentViewExport;
   }
 
   private buildViewExportNode(

@@ -21,6 +21,18 @@ import {
 
 const DEFAULT_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 
+/**
+ * Upper bound on placeholder nodes produced by a single render cycle.
+ *
+ * The per-loop `skeleton_rows` cap (20) is a per-list limit, so a page with a
+ * dozen loops could still emit hundreds of placeholders. Those nodes are then
+ * discarded on the first real render, so the only thing a large placeholder
+ * tree buys is a slower first paint. 300 nodes is well above the number of
+ * placeholders that can be visible at once, and small enough that the
+ * placeholder pass stays cheap.
+ */
+const SKELETON_NODE_BUDGET = 300;
+
 interface NormalizedNode {
   id: string;
   type: "Container" | "Component" | "Text" | "Condition" | "Loop";
@@ -102,6 +114,14 @@ export class RenderKernel {
   private evaluationBase: { version: number; context: Record<string, any> } | null = null;
   // When true, unresolved data bindings are replaced with skeleton placeholders.
   private skeletonMode = false;
+  // Global placeholder budget for one render cycle. Per-loop caps alone let a
+  // page with many loops emit hundreds of placeholder nodes, which then had to
+  // be thrown away; the budget keeps the placeholder DOM bounded.
+  private skeletonNodeBudget = SKELETON_NODE_BUDGET;
+  // Number of placeholder nodes the last render cycle actually produced. Zero
+  // means the skeleton pass rendered exactly the live tree, so ending the data
+  // phase must not trigger a second full render.
+  private lastSkeletonNodeCount = 0;
 
   constructor(
     adapter: RendererAdapter,
@@ -261,6 +281,7 @@ export class RenderKernel {
   private renderTree(irTree: any): RenderCycleResult {
     return mclPerf.measure("render.cycle", () => {
       this.evaluationBase = null;
+      this.beginSkeletonPass();
       const normalized = this.normalizeFor(irTree);
       const bindingGraph = this.getCachedBindingGraph(irTree);
       const virtualTree = normalized
@@ -417,7 +438,13 @@ export class RenderKernel {
     if (skeletonRowCount > 0) {
       const rows: VirtualTree[] = [];
       for (let index = 0; index < skeletonRowCount; index += 1) {
-        const instanceKey = `${node.id}:skeleton:${index}`;
+        // Stop as soon as the global placeholder budget is spent: further rows
+        // would only be thrown away on the first real render.
+        if (this.skeletonNodeBudget <= 0) {
+          break;
+        }
+        const instanceKey = this.resolveSkeletonRowInstanceKey(node, index, context);
+        this.consumeSkeletonBudget();
         const row = this.wrapChildren(
           node,
           {
@@ -499,10 +526,13 @@ export class RenderKernel {
     const requested = Number.isFinite(parsed) ? parsed : 5;
     const capped = Math.max(0, Math.min(20, Math.trunc(requested)));
     const depth = context.skeletonDepth ?? 0;
+    // The per-list cap is also bounded by what is left of the global budget, so
+    // a page with many loops cannot emit hundreds of throwaway placeholders.
+    const budget = Math.max(0, this.skeletonNodeBudget);
     if (depth <= 0) {
-      return capped;
+      return Math.min(capped, budget);
     }
-    return Math.min(capped, depth === 1 ? 2 : 1);
+    return Math.min(capped, depth === 1 ? 2 : 1, budget);
   }
 
   private markSkeletonRow(row: VirtualElement): VirtualElement {
@@ -682,6 +712,7 @@ export class RenderKernel {
     context: RenderContext,
     instanceKey: string,
   ): VirtualElement {
+    this.consumeSkeletonBudget();
     const props = this.resolveProps(node, context, instanceKey);
     for (const key of ["data", "url", "src", "href", "text", "value", "svgContent", "svg_content"]) {
       delete props[key];
@@ -708,6 +739,7 @@ export class RenderKernel {
   }
 
   private buildInlineSkeleton(instanceKey: string): VirtualElement {
+    this.consumeSkeletonBudget();
     return {
       tag: "span",
       key: instanceKey,
@@ -720,6 +752,27 @@ export class RenderKernel {
       styles: {},
       children: [],
     };
+  }
+
+  private consumeSkeletonBudget(): void {
+    this.skeletonNodeBudget = Math.max(0, this.skeletonNodeBudget - 1);
+    this.lastSkeletonNodeCount += 1;
+  }
+
+  /** Reset the per-render placeholder budget and its counter. */
+  private beginSkeletonPass(): void {
+    this.skeletonNodeBudget = SKELETON_NODE_BUDGET;
+    this.lastSkeletonNodeCount = 0;
+  }
+
+  /**
+   * How many placeholder nodes the last render cycle produced.
+   *
+   * Zero means the placeholder pass produced the live tree, so the caller can
+   * end the data phase without a second full render.
+   */
+  public getLastSkeletonNodeCount(): number {
+    return this.lastSkeletonNodeCount;
   }
 
   private withInlineSkeleton(children: VirtualTree[], instanceKey: string): VirtualTree[] {
@@ -1272,6 +1325,25 @@ export class RenderKernel {
       : undefined;
     const stableKey = explicitKey ?? item?.id ?? item?.key ?? index;
     return `${context.templatePath}:${node.id}:${String(stableKey)}`;
+  }
+
+  /**
+   * Instance key for a placeholder loop row.
+   *
+   * Placeholder rows used to be keyed `${node.id}:skeleton:${index}`, which can
+   * never equal a live row's key (`${templatePath}:${node.id}:${stableKey}`).
+   * The adapter therefore destroyed every placeholder subtree and rebuilt the
+   * real one, turning the first data arrival into a full second render of the
+   * list. Reusing the live key rule (with the row index as the fallback stable
+   * key, exactly as a live row without an id would resolve) lets keyed
+   * reconcile upgrade the placeholder element in place.
+   */
+  private resolveSkeletonRowInstanceKey(
+    node: NormalizedNode,
+    index: number,
+    context: RenderContext,
+  ): string {
+    return `${context.templatePath}:${node.id}:${String(index)}`;
   }
 
   private extractEventPayload(domEvent?: Event): Record<string, any> {

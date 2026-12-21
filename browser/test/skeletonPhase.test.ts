@@ -386,3 +386,85 @@ test("ThemeInjector 注入独立的骨架样式", async () => {
     cleanup(sdk, container);
   }
 });
+
+test("骨架行升级为真实行时复用同一个元素", async () => {
+  const { sdk, container } = await mountBase();
+  try {
+    const skeletonRows = container.querySelectorAll('[data-mcl-skeleton="row"]');
+    assert.equal(skeletonRows.length, 5, "空列表应生成 5 行占位");
+    const firstSkeletonRow = skeletonRows[0];
+    const firstSkeletonKey = firstSkeletonRow.getAttribute("data-mcl-instance-key");
+    assert.ok(firstSkeletonKey, "骨架行应带实例键");
+
+    sdk.updateState({
+      kpi: { x: "1" },
+      rows: [{ name: "A" }, { name: "B" }],
+      chart: { labels: ["Mon"], series: [] },
+    });
+
+    // The live row that takes over index 0 must reuse the placeholder element:
+    // the skeleton key rule now matches the live key rule for the same row.
+    const liveRows = container.querySelectorAll(".cell");
+    assert.equal(liveRows.length, 2);
+    // The placeholder wrapper must be the very element the live row reuses.
+    const firstLiveRow = liveRows[0].closest('[data-mcl-instance-key="' + firstSkeletonKey + '"]');
+    assert.equal(
+      firstLiveRow,
+      firstSkeletonRow,
+      "首行占位元素应被真实行原地复用",
+    );
+    assert.equal(container.querySelectorAll('[data-mcl-skeleton="row"]').length, 0);
+  } finally {
+    cleanup(sdk, container);
+  }
+});
+
+test("多循环页面受全局骨架节点预算约束", async () => {
+  const loops = Array.from({ length: 12 }, (_, loopIndex) => ({
+    id: `loop_${loopIndex}`,
+    type: "loop",
+    attributes: { expression: `{each: self.rows_${loopIndex} as row}`, skeleton_rows: 20 },
+    children: [
+      {
+        id: `cell_${loopIndex}`,
+        type: "component",
+        componentName: "text",
+        isBuiltIn: false,
+        attributes: { class: `cell_${loopIndex}` },
+        textContent: "$row.name",
+      },
+    ],
+  }));
+  const state: Record<string, any> = {};
+  for (let loopIndex = 0; loopIndex < 12; loopIndex += 1) state[`rows_${loopIndex}`] = [];
+  const { sdk, container } = await mountBase({}, { id: "root", type: "view", children: loops }, state);
+  try {
+    const rows = container.querySelectorAll('[data-mcl-skeleton="row"]').length;
+    assert.ok(rows > 0, "空列表仍应生成占位");
+    assert.ok(rows <= 300, `骨架节点应受全局预算约束，实际 ${rows}`);
+  } finally {
+    cleanup(sdk, container);
+  }
+});
+
+test("页面数据随源码就绪时跳过骨架阶段，不产生二次渲染", async () => {
+  const readyState = {
+    kpi: { x: "7" },
+    rows: [{ name: "A" }],
+    chart: { labels: ["Mon"], series: [{ name: "clicks", values: [1] }] },
+    error_text: "",
+    loading: false,
+    store_text: "",
+  };
+  const { sdk, container } = await mountBase({}, baseIr, readyState);
+  try {
+    // The first paint is already the live tree, so the data phase must settle
+    // immediately instead of scheduling a second full render.
+    assert.equal(sdk.getDataPhase(), "ready");
+    assert.equal(container.hasAttribute("inert"), false);
+    assert.equal(container.querySelector('[data-mcl-skeleton]'), null);
+    assert.equal(container.querySelector("#kpi_value")?.textContent, "7");
+  } finally {
+    cleanup(sdk, container);
+  }
+});

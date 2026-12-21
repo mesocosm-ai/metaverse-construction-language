@@ -174,7 +174,13 @@ def normalize_where(where: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         key = str(raw_key or "").strip()
         if not key:
             raise DataQueryError("WHERE_INVALID", "where keys must be non-empty")
-        if key.startswith(".") or key.startswith("$"):
+        # A dot path is allowed, but never a leading dot, a `$` segment or an
+        # empty segment: those would either escape the record or silently
+        # resolve to nothing.
+        segments = key.split(".")
+        if key.startswith(".") or key.startswith("$") or any(not part for part in segments):
+            raise DataQueryError("WHERE_INVALID", f"Unsafe filter field: {key}")
+        if any(part.startswith("$") for part in segments):
             raise DataQueryError("WHERE_INVALID", f"Unsafe filter field: {key}")
         if isinstance(raw_value, dict) and raw_value:
             op_map = {_OP_ALIASES.get(str(op), str(op)): value for op, value in raw_value.items()}
@@ -271,27 +277,113 @@ def _compare(left: Any, op: str, right: Any) -> bool:
 
 
 def record_matches(record: Dict[str, Any], where: Dict[str, Any]) -> bool:
+    """True when a record satisfies every filter entry.
+
+    A key may be a dot path (``"doc.lang"``) so a nested field is filterable
+    without flattening the record; a raw ``$op`` map is accepted as well as the
+    normalized one, because a caller filtering an already-loaded record does not
+    pass through ``normalize_where``.  A missing path never matches.
+    """
     for key, expected in where.items():
-        if isinstance(expected, dict) and expected and all(op in FILTER_OPS for op in expected):
-            for op, value in expected.items():
-                if not _compare(record.get(key), op, value):
-                    return False
-            continue
-        if record.get(key) != expected:
+        text = str(key or "")
+        if text.startswith(".") or text.startswith("$") or any(not part for part in text.split(".")):
+            raise DataQueryError("WHERE_INVALID", f"Unsafe filter field: {text}")
+        if "." in text:
+            found, actual = resolve_field_path(record, text)
+            if not found:
+                return False
+        else:
+            actual = record.get(text)
+        if isinstance(expected, dict) and expected:
+            op_map = {_OP_ALIASES.get(str(op), str(op)): value for op, value in expected.items()}
+            if all(op in FILTER_OPS for op in op_map):
+                for op, value in op_map.items():
+                    if not _compare(actual, op, value):
+                        return False
+                continue
+        if actual != expected:
             return False
     return True
 
 
 def apply_projection(record: Dict[str, Any], fields: Optional[List[str]]) -> Dict[str, Any]:
+    """Project a record onto ``fields``.
+
+    A field may be a dot path (``"doc.phase"``, ``"doc.moves.0.phase"``), which
+    is resolved through nested dicts and numeric list indexes.  Fields sharing a
+    prefix merge into one nested object; a path that does not exist is skipped
+    instead of producing a null.  ``id`` is included by default unless the
+    caller listed it explicitly.
+    """
     if fields is None:
         return dict(record)
     projected: Dict[str, Any] = {}
     if "id" not in fields and "id" in record:
         projected["id"] = record["id"]
     for field_name in fields:
-        if field_name in record:
-            projected[field_name] = record[field_name]
+        text = str(field_name or "").strip()
+        if not text:
+            continue
+        if text in record:
+            projected[text] = record[text]
+            continue
+        if "." not in text:
+            continue
+        found, value = resolve_field_path(record, text)
+        if not found:
+            continue
+        _assign_field_path(projected, text, value)
     return projected
+
+
+def project_fields(record: Any, fields: Optional[List[str]]) -> Any:
+    """Public projection helper shared by ``db.query`` and the inspection tools.
+
+    Non-dict values are returned unchanged so a caller can project a mixed list
+    without type-checking every row.
+    """
+    if not isinstance(record, dict):
+        return record
+    return apply_projection(record, fields)
+
+
+def resolve_field_path(record: Any, path: str) -> Tuple[bool, Any]:
+    """Resolve a dot path through dicts and numeric list indexes."""
+    current: Any = record
+    for part in path.split("."):
+        if current is None:
+            return False, None
+        if isinstance(current, dict):
+            if part not in current:
+                return False, None
+            current = current[part]
+            continue
+        if isinstance(current, (list, tuple)):
+            try:
+                index = int(part)
+            except (TypeError, ValueError):
+                return False, None
+            if index < 0 or index >= len(current):
+                return False, None
+            current = current[index]
+            continue
+        return False, None
+    return True, current
+
+
+def _assign_field_path(projected: Dict[str, Any], path: str, value: Any) -> None:
+    """Write ``value`` at ``path`` inside the projected object."""
+    parts = path.split(".")
+    target: Any = projected
+    for part in parts[:-1]:
+        existing = target.get(part)
+        if isinstance(existing, dict):
+            target = existing
+            continue
+        child: Dict[str, Any] = {}
+        target[part] = child
+        target = child
+    target[parts[-1]] = value
 
 
 def sort_records(records: List[Dict[str, Any]], order: List[Tuple[str, str]]) -> List[Dict[str, Any]]:

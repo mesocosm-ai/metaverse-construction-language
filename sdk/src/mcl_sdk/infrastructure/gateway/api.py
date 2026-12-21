@@ -122,7 +122,7 @@ class GatewayService:
         self.snapshot_repo = snapshot_repo
         self.schedule_service = schedule_service or ScheduleService(runtime, snapshot_repo)
         
-    def compile(self, req: UnifiedCompileRequest) -> UnifiedCompileResponse:
+    def compile(self, req: UnifiedCompileRequest, persist: bool = True) -> UnifiedCompileResponse:
         internal_req = CompileRequest(
             source_code=req.source_code,
             language_type=req.language_type,
@@ -135,7 +135,9 @@ class GatewayService:
         snapshot = self.orchestrator.compile(internal_req)
         
         # 保存快照以支持回退
-        if snapshot.overall_status.value in ("success", "partial"):
+        # ``persist=False`` 是无副作用预检：只返回诊断，不改动已发布快照，
+        # 这样校验候选源码不会让 live 指针移动。
+        if persist and snapshot.overall_status.value in ("success", "partial"):
             self.snapshot_repo.save(snapshot)
             
         return UnifiedCompileResponse(

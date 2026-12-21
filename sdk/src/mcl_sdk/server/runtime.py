@@ -57,6 +57,20 @@ from ..infrastructure.capabilities import CapabilityRuntime
 from .inspect import inspect_data
 from .spaces import ReferenceSpace
 
+# The inspection layer is pure text processing; both the reference host and the
+# local tool share it so the page-option contract cannot drift between them.
+from ..application.inspection import (
+    InspectionError,
+    PageInspectionContext,
+    SourceDocument,
+    build_page_payload,
+    filter_mcs_source,
+    mcs_method_filter_error,
+    normalize_mcs_options,
+    normalize_page_options,
+    select_mcs_method_names,
+)
+
 CONTRACT_VERSION = "2.2.0"
 LEGACY_CONTRACT_VERSION = "2.0.0"
 SUPPORTED_CONTRACT_VERSIONS = ("2.2.0", "2.1.0", "2.0.0")
@@ -937,6 +951,7 @@ class ReferenceRuntime:
         mode: str = "ACCESS",
         data_options: Optional[Dict[str, Any]] = None,
         page_options: Optional[Dict[str, Any]] = None,
+        mcs_options: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Return Space structure without values unless a data query is explicit."""
         keys = {str(target).strip().lower() for target in (targets or [])}
@@ -955,9 +970,14 @@ class ReferenceRuntime:
                     if not source:
                         page = {"status": "error", "code": "PAGE_NOT_FOUND", "route": route}
                     elif mode == "DEVELOPMENT":
-                        page = {"route": route, "source_code": source}
+                        page = self._inspect_page(route=route, source=source, page_options=page_options)
                     else:
-                        page = {"route": route, "note": "Source is hidden in ACCESS mode; use DEVELOPMENT."}
+                        page = {
+                            "status": "ok",
+                            "route": route,
+                            "totalLines": len(source.split("\n")),
+                            "note": "Source is hidden in ACCESS mode; use DEVELOPMENT.",
+                        }
             mcl: Dict[str, Any] = {
                 "entry": index.entry if index else ENTRY_ROUTE,
                 "pages": index.summaries() if index else [],
@@ -970,12 +990,47 @@ class ReferenceRuntime:
             result["mcl"] = mcl
         if "mcs" in keys:
             mcs = self.method_signatures(space)
+            normalized_mcs = normalize_mcs_options(mcs_options)
+            if normalized_mcs:
+                available = [str(item.get("name") or "") for item in mcs.get("methods", [])]
+                selected, missing = select_mcs_method_names(available, normalized_mcs)
+                if missing or (not selected and available):
+                    result["mcs"] = mcs_method_filter_error(available, missing, normalized_mcs)
+                    if "data" in keys:
+                        result["data"] = self.inspect_data(space, mode=mode, data_options=data_options)
+                    return result
+                mcs["methods"] = [
+                    item for item in mcs.get("methods", [])
+                    if str(item.get("name") or "") in set(selected)
+                ]
+                if mode == "DEVELOPMENT":
+                    filtered, _absent = filter_mcs_source(space.mcs_source, selected)
+                    mcs["source_code"] = filtered
             if mode == "DEVELOPMENT":
-                mcs["source_code"] = space.mcs_source
+                mcs.setdefault("source_code", space.mcs_source)
             result["mcs"] = mcs
         if "data" in keys:
             result["data"] = self.inspect_data(space, mode=mode, data_options=data_options)
         return result
+
+    def _inspect_page(
+        self,
+        *,
+        route: str,
+        source: str,
+        page_options: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Run the shared page-inspection contract for the reference host."""
+        options = normalize_page_options(page_options)
+        options.pop("page", None)
+        document = SourceDocument(source)
+        context = PageInspectionContext(route=route, path=route, etag=document.etag)
+        try:
+            payload = build_page_payload(document, options, context=context)
+        except InspectionError as exc:
+            return {"status": "error", "route": route, **exc.to_payload()}
+        payload.setdefault("route", route)
+        return payload
 
     def diagnostics(self, space: ReferenceSpace) -> Dict[str, Any]:
         snapshot_id = self.latest_snapshot.get(space.ref.path, "")
