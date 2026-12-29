@@ -39,7 +39,7 @@
     "bench:adapter": "node --require ts-node/register/transpile-only bench/render-adapter-bench.ts"
   },
   "dependencies": {
-    "dompurify": "^3.5.1",
+    "dompurify": "^3.5.2",
     "echarts": "^6.1.0",
     "marked": "^18.0.5",
     "pyodide": "^0.23.4"
